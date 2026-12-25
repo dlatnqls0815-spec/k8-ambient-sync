@@ -20,15 +20,21 @@ public final class SyncEngine {
         byte[] color(int red, int green, int blue);
     }
 
+    /** Optional wall-monotonic clock used after blocking connect/write calls so backoff waits from failure time. */
+    public interface Clock {
+        long nowMillis();
+    }
+
     private final Transport transport;
     private final int maximumBrightness;
     private final boolean observedLotus, lotusPower;
     private final ColorCodec codec;
+    private Clock clock;
     private AmbientState desired;
     private boolean enabled, hadConnection, lastDataWasColor;
     private Boolean sentOn;
     private int sentRed = -1, sentGreen = -1, sentBlue = -1, sentBrightness = -1;
-    private long lastTick = -1, lastAttempt = -1, retryAt, retryDelay = 100;
+    private long lastTick = -1, lastAttempt = -1, retryAt, retryDelay = 100, maxRetryDelay = 5000;
     private long successfulWrites, connectionAttempts, failures;
     private long startupAt = -1;
     private boolean startupComplete;
@@ -108,6 +114,34 @@ public final class SyncEngine {
         }
     }
 
+    /** Sets an optional monotonic clock read after blocking connect/write calls (null uses tick's argument). */
+    public void setClock(Clock clock) {
+        this.clock = clock;
+    }
+
+    /** Caps the exponential reconnect backoff (minimum 100 ms). */
+    public void setMaxRetryDelayMs(long maxMs) {
+        if (maxMs < 100) throw new IllegalArgumentException("Max retry delay must be >= 100 ms");
+        maxRetryDelay = maxMs;
+        if (retryDelay > maxRetryDelay) retryDelay = maxRetryDelay;
+    }
+
+    /** Clears pending backoff so the next tick tries to connect immediately. */
+    public void resetRetry() {
+        retryAt = 0;
+        retryDelay = 100;
+    }
+
+    /** Forces the current color frame to be sent once more without restarting power or startup fade. */
+    public void requestColorResend() {
+        sentRed = sentGreen = sentBlue = -1;
+    }
+
+    /** True once connected and ready to send frames. */
+    public boolean isConnected() {
+        return hadConnection && transport.connected();
+    }
+
     /** Writes accepted by the transport, not acknowledgments from a physical LED. */
     public long getSuccessfulWrites() { return successfulWrites; }
     public long getConnectionAttempts() { return connectionAttempts; }
@@ -137,7 +171,7 @@ public final class SyncEngine {
                 transport.connect();
                 if (!transport.connected()) throw new IOException();
             } catch (IOException ignored) {
-                failed(monotonicMillis);
+                failed(nowAfterCall(monotonicMillis));
                 return;
             }
         }
@@ -174,7 +208,7 @@ public final class SyncEngine {
                 sentGreen = green;
                 sentBlue = blue;
             } catch (IOException ignored) {
-                failed(monotonicMillis);
+                failed(nowAfterCall(monotonicMillis));
             }
             return;
         }
@@ -227,8 +261,14 @@ public final class SyncEngine {
                 sentBrightness = targetBrightness;
             }
         } catch (IOException ignored) {
-            failed(monotonicMillis);
+            failed(nowAfterCall(monotonicMillis));
         }
+    }
+
+    private long nowAfterCall(long fallbackMillis) {
+        if (clock == null) return fallbackMillis;
+        long actual = clock.nowMillis();
+        return actual > fallbackMillis ? actual : fallbackMillis;
     }
 
     private static int scale(int channel, int percent) {
@@ -270,7 +310,7 @@ public final class SyncEngine {
         hadConnection = false;
         forgetSent();
         retryAt = now > Long.MAX_VALUE - retryDelay ? Long.MAX_VALUE : now + retryDelay;
-        retryDelay = Math.min(5000, retryDelay * 2);
+        retryDelay = Math.min(maxRetryDelay, retryDelay * 2);
         try { transport.disconnect(); }
         catch (IOException ignored) { /* The original failure already records this recovery attempt. */ }
     }

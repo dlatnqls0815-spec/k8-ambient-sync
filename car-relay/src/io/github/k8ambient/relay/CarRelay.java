@@ -186,8 +186,19 @@ public final class CarRelay {
         return RECORD_TAGS.matcher(line).matches() || RECORD_WORDS.matcher(line).matches();
     }
 
+    /**
+     * 0.4.6(2026-12-11): 과속 분석 기록기는 표시 파일이 있을 때만 켠다. 필터 없는 "logcat -v time" 을 한 줄씩 정규식으로 걸러서,
+     * 순정 라디오처럼 로그를 많이 찍는 앱이 켜지면 이 스레드가 CPU 20~26% 를 썼다(실차 top, 테마 라디오 화면 버벅임).
+     * 다시 켜기: nemesis root -c "touch /data/nemesis/logs/k8ambient.relay/record.on" 후 중계 재시작.
+     */
+    static final String RECORD_FLAG = "record.on";
+
     private static void record() {
         File dir = new File(RECORD_DIR);
+        if (!new File(dir, RECORD_FLAG).isFile()) {
+            log("recorder off (no " + RECORD_FLAG + ")");
+            return;
+        }
         while (true) {
             Process process = null;
             FileOutputStream out = null;

@@ -1,5 +1,31 @@
 # 진행 상황
 
+## 휴대폰 0.5.10(연결 안정화 · 과속단속 동기화 보강 · One UI 개편) 설치 — 2026-12-25 (Gemini)
+
+- 사용자 보고: (1) 주행 중 엠비언트 연결이 끊겨 기본색으로 바뀌고 계속 연결이 안 되는 경우가 있음, (2) 과속 단속 시 대시보드와 문 중 한쪽이 빨간색으로 안 바뀌는 경우가 있음(스포츠 모드 전환은 정상), (3) 앱 가독성이 떨어져 최신 One UI 스타일로 디자인 개편 요청.
+- 진단 근거(`relay-events.log`, `dumpsys bluetooth_manager`):
+  - 주행 중 `12-24 19:09`, `19:17`, `12-25 06:38`에 Lotus·Zengge 두 조명이 정확히 1.5초 차이로 동시에 `끊김(8)`(Supervision Timeout).
+  - 치명 버그: `SyncEngine.tick()`이 10초 블록되는 `connect()` 실패 뒤 `connect()` 이전 시각으로 `retryAt`을 계산해 5초 백오프가 무력화되고 25ms마다 무한 `connectGatt`(24시간 15,750회) 폭주 → BLE 스택 피로/`status=133` 먹통. `GattTransport` 콜백에도 `if (g != gatt) return;`이 빠져 이전 연결의 늦은 끊김 콜백이 새 연결을 깨뜨릴 수 있었음.
+  - 과속 단속(`warning=true`)은 페이드 0ms라 `WRITE_TYPE_NO_RESPONSE` 패킷을 단 1번만 보내고, 깜빡임 꺼짐(`alertBlink=false`) 상태에서는 이후 1초마다 오는 켜짐 프레임도 중복 제거로 버려져 첫 패킷 1개만 누락돼도 단속 끝까지 한쪽 조명이 원래 색으로 남음. 또한 `ALERT 0` 뒤 0.15~0.21초 늦게 도착하는 마지막 경고 빨강(`00ff0032001d`)이 평소 색으로 처리돼 색이 튀는 현상 3건 확인(`19:18`, `19:29`, `19:43`).
+- 수정:
+  - 코어(Java 7): `SyncEngine`에 `Clock`(블록 호출 이후 실제 시각 기준 백오프), `setMaxRetryDelayMs()`, `resetRetry()`, `requestColorResend()`, `isConnected()` 추가. `AlertTailFilter` 추가(`ALERT 0` 뒤 600ms 이내 잔여 경고 빨강 차단). `TestMain` 단위 테스트 15개 추가.
+  - `GattTransport`: 모든 GATT 콜백에 `if (g != gatt) return;` 추가, `CONNECTION_PRIORITY_BALANCED`로 안정화, 연속 실패 시 3초 스택 정리 쿨다운 추가.
+  - `RelayService`: 차량 연결 시 조명 백오프 최대 3초 + `ACL_CONNECTED`/차량 연결 시 즉시 `resetRetry()`, 차량 미연결 시 최대 20초 백오프. 과속 경고 때 Lotus도 즉시 전송 + 180ms 확인 재전송 + 경고 중 1초 켜짐 프레임마다 색 재전송 + `AlertTailFilter` 적용. 조명 재연결 900ms 후 확인 색 재전송.
+  - UI(`OneUiStyle` + `MainActivity`): 최신 삼성 One UI 7/8 스타일(시스템 다크/라이트 자동 전환, 26dp 둥근 카드, 상단 마스터 토글 바, 실시간 색상 미리보기 + 연결 상태 LED 닷, 접기/펼치기 세부 색 보정·고급 설정·진단 카드).
+- 검사·빌드·설치: `tools/check.py` 통과(코어 503, Python 90·1 건너뜀, 호스트 14, 진단 37, 프로브 24, API 19 컴파일). APK `0.5.10` 설치 직후 `setContentView()` 전 `window.getInsetsController()` 호출 NPE 수정 → `0.5.11`(code 29, sha256 `7742eea6…072c5`) → `../../deliverables/k8-ambient-phone-relay-0.5.11.apk`. 무선 ADB 설치 후 `MainActivity` 정상 기동(218ms, 크래시 0건) 및 서비스 자동 재시작 확인. 실차 주행 재확인 대기.
+
+## 차량 중계 0.4.6(기록기 끔) 설치 · 휴대폰 0.5.8(과속 깜빡임 켜기/끄기) — 2026-12-11 (Claude)
+
+- 원인: 라디오 재생 중 차 화면이 버벅일 때 `CarRelay`가 CPU 20~26%를 썼다. 과속 분석용 '기록기' 스레드가 필터 없는 `logcat -v time`을 한 줄씩 정규식으로 읽는데,
+  순정 라디오가 로그를 매우 많이 찍는다(버퍼 2만 줄이 약 90초 분량).
+- 수정: 기록기는 `/data/nemesis/logs/k8ambient.relay/record.on` 파일이 있을 때만 켠다(기본 꺼짐, 로그 `recorder off (no record.on)`).
+  다시 켜려면 `nemesis root -c "touch /data/nemesis/logs/k8ambient.relay/record.on"` 뒤 중계 재시작.
+- 14:48 `nemesis install --update`로 0.4.6 설치. `CarRelay` 1개 실행, 휴대폰 10초 뒤 재연결, 중계 logcat은 CPU 목록에서 사라짐.
+- 주의: 업데이트로 예전 중계가 죽어도 그 자식 logcat(필터·무필터 각 1개)은 init 밑에 남아 계속 돈다. 이번엔 `kill`로 정리했다. 다음 설치 때도 `ps | grep logcat`로 확인할 것.
+- 휴대폰 0.5.8(code 26): 설정에 "과속 카메라 경고 때 깜빡이기" 체크(기본 켜짐). (0.5.9, code 27: 사용자 요청으로 끄면 빨강 켜짐 프레임만 따르고 꺼짐 프레임은 버려 깜빡이지 않고 빨강 유지. 0.5.8은 경고 중 평소 색이었음.)
+  APK `../../deliverables/k8-ambient-phone-relay-0.5.9.apk`(14:57 휴대폰 설치, 재연결 확인). 0.5.8은 14:54 휴대폰 adb 설치(0.5.7→0.5.8), 서비스 자동 재시작·차 재연결, 체크 표시(켜짐) 확인. 실차 경고 확인은 아직.
+- 검사: `tools/check.py` 통과(코어 488, 호스트 14, 진단 37, 프로브 24, 차량 중계 API 19 컴파일).
+
 ## 휴대폰 0.5.7: 과속 경고 뒤 스포츠 빨강에 머무는 문제 — 2026-11-23 (Claude, 20:48 휴대폰 설치, 실차 경고 상황 미확인)
 
 - 사용자 보고: 마이 드라이브 자동이 엔진을 스포츠로 바꿔 앰비언트가 빨강일 때 과속 경고가 오면, 경고가 끝난 뒤 엔진이 에코로 돌아와도 사제 조명이 빨강에 머문다.

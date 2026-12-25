@@ -26,7 +26,10 @@ final class GattTransport implements SyncEngine.Transport {
     static final UUID ZENGGE_SERVICE = uuid16(0xffff), ZENGGE_WRITE = uuid16(0xff01), ZENGGE_NOTIFY = uuid16(0xff02);
     static final UUID TRIONES_SERVICE = uuid16(0xffd5), MAGIC_SERVICE = uuid16(0xffe5);
     static final UUID CCCD = uuid16(0x2902);
-    private static final long CONNECT_MS = 12000, WRITE_MS = 1000;
+    private static final long CONNECT_MS = 11000, WRITE_MS = 1000;
+    /** Cooldown after repeated GATT errors (e.g. status 133) so the Android BLE stack can clear. */
+    private static final long ERROR_COOLDOWN_MS = 3000;
+    private static final int ERROR_COOLDOWN_STREAK = 3;
     /** Normal discovery takes about 0.6 s; a hung one (seen after ignition) never finishes. */
     private static final long DISCOVER_MS = 3000;
     /**
@@ -78,7 +81,7 @@ final class GattTransport implements SyncEngine.Transport {
     private int effectiveWriteType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
     private volatile boolean ready;
     private int state = -1, discoverStatus = -1, writeStatus = -1;
-    private int mtu;
+    private int mtu, consecutiveFailures;
     /** System.currentTimeMillis() before which a new connection would reuse the old link. */
     private long freshLinkAfter;
     private boolean discovered, writeDone, descriptorDone;
@@ -114,6 +117,7 @@ final class GattTransport implements SyncEngine.Transport {
     private final BluetoothGattCallback callback = new BluetoothGattCallback() {
         @Override public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
             synchronized (lock) {
+                if (g != gatt) return;
                 state = newState;
                 if (newState != BluetoothProfile.STATE_CONNECTED) ready = false;
                 lock.notifyAll();
@@ -123,6 +127,7 @@ final class GattTransport implements SyncEngine.Transport {
 
         @Override public void onServicesDiscovered(BluetoothGatt g, int status) {
             synchronized (lock) {
+                if (g != gatt) return;
                 discoverStatus = status;
                 discovered = true;
                 lock.notifyAll();
@@ -131,6 +136,7 @@ final class GattTransport implements SyncEngine.Transport {
 
         @Override public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
             synchronized (lock) {
+                if (g != gatt) return;
                 descriptorDone = true;
                 lock.notifyAll();
             }
@@ -138,6 +144,7 @@ final class GattTransport implements SyncEngine.Transport {
 
         @Override public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
             synchronized (lock) {
+                if (g != gatt) return;
                 writeStatus = status;
                 writeDone = true;
                 lock.notifyAll();
@@ -209,10 +216,12 @@ final class GattTransport implements SyncEngine.Transport {
                     synchronized (lock) { await(WRITE_MS, new Done() { public boolean done() { return descriptorDone; } }); }
                 }
             }
-            // Shortest connection interval, so each color write leaves within a few milliseconds.
-            opened.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+            // Balanced interval (30-50 ms) matches our 50 ms write pacing while avoiding supervision
+            // timeouts (status 8) seen under CONNECTION_PRIORITY_HIGH during driving radio traffic.
+            opened.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED);
             characteristic = found;
             ready = true;
+            consecutiveFailures = 0;
             synchronized (lock) {
                 reportStatus(minMtu <= 0 ? "준비됨"
                         : mtu >= minMtu ? "준비됨 (MTU " + mtu + ")"
@@ -224,6 +233,10 @@ final class GattTransport implements SyncEngine.Transport {
             throw new IOException("permission");
         } catch (IOException error) {
             closeGatt();
+            consecutiveFailures++;
+            if (consecutiveFailures >= ERROR_COOLDOWN_STREAK) {
+                freshLinkAfter = Math.max(freshLinkAfter, System.currentTimeMillis() + ERROR_COOLDOWN_MS);
+            }
             reportStatus("연결 실패: " + error.getMessage());
             throw error;
         } catch (IllegalArgumentException error) {

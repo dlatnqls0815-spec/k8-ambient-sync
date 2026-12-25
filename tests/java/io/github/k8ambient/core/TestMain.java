@@ -24,7 +24,7 @@ public final class TestMain {
 
     private static final class MockTransport implements SyncEngine.Transport {
         final List<byte[]> writes = new ArrayList<byte[]>();
-        Action afterWrite;
+        Action afterWrite, onConnect;
         boolean connected, failWrite, failEveryWrite, silentConnect, failDisconnect;
         boolean acceptObservedLotus;
         int failedConnects, connects, writeAttempts, disconnects;
@@ -32,6 +32,7 @@ public final class TestMain {
         public boolean connected() { return connected; }
         public void connect() throws IOException {
             connects++;
+            if (onConnect != null) onConnect.run();
             if (failedConnects > 0) { failedConnects--; throw new IOException("private synthetic detail"); }
             connected = !silentConnect;
         }
@@ -1223,7 +1224,76 @@ public final class TestMain {
         check(!fresh.sportActive(), "eco without feedback is not sport");
     }
 
+    private static void alertTailAndSyncResend() {
+        SmlStatus alertRedOn = sml("00ff0032001d0b0101");
+        SmlStatus alertRedOff = sml("00ff0032001d010101");
+        SmlStatus purple = sml("0078001c00ef0b0101");
+
+        AlertTailFilter tail = new AlertTailFilter(600);
+        check(!tail.shouldDropPostAlert(alertRedOn, 1000), "inactive before any alert");
+        tail.onAlertStart();
+        tail.onAlertStatus(alertRedOn);
+        tail.onAlertEnd(1000);
+        check(tail.shouldDropPostAlert(alertRedOn, 1200), "late red 200ms after ALERT 0 dropped");
+        check(tail.shouldDropPostAlert(alertRedOff, 1400), "late off-red 400ms after ALERT 0 dropped");
+        check(!tail.shouldDropPostAlert(purple, 1450), "normal color accepted and closes window");
+        check(!tail.shouldDropPostAlert(alertRedOn, 1500), "window stays closed after normal color");
+
+        tail.onAlertStart();
+        tail.onAlertStatus(alertRedOn);
+        tail.onAlertEnd(2000);
+        check(!tail.shouldDropPostAlert(alertRedOn, 2700), "expired window lets color through");
+
+        // Blocking connect failure uses post-call clock so backoff is not eaten by connect timeout.
+        final long[] fakeClock = {0};
+        MockTransport slowFail = new MockTransport();
+        slowFail.onConnect = new Action() { public void run() { fakeClock[0] += 10000; } };
+        slowFail.failedConnects = 2;
+        slowFail.acceptObservedLotus = true;
+        SyncEngine engine = SyncEngine.forScaledColor(slowFail, new ZenggeFrames.Codec(ColorOrder.RGB), 100);
+        engine.setClock(new SyncEngine.Clock() { public long nowMillis() { return fakeClock[0]; } });
+        engine.setMaxRetryDelayMs(20000);
+        engine.setEnabled(true);
+        engine.onState(new AmbientState(255, 0, 0, 100, true));
+        engine.tick(0);
+        check(slowFail.connects == 1, "first connect attempted");
+        engine.tick(10050);
+        check(slowFail.connects == 1, "backoff waits after 10s connect failure (not immediate retry)");
+        engine.tick(10100);
+        check(slowFail.connects == 2, "second connect runs once backoff elapses");
+        engine.tick(20150);
+        check(slowFail.connects == 2, "doubled backoff (200ms) waits after second failure");
+        engine.resetRetry();
+        engine.tick(20160);
+        check(slowFail.connects == 3 && engine.isConnected(), "resetRetry connects immediately");
+        check(slowFail.writes.size() == 1, "initial color sent on connect");
+
+        // requestColorResend resends the same color without toggling power or restarting fade.
+        engine.tick(20300);
+        check(slowFail.writes.size() == 1, "unchanged color deduplicated");
+        engine.requestColorResend();
+        engine.tick(20350);
+        check(slowFail.writes.size() == 2, "requestColorResend forces one more color frame");
+
+        // Same check for Lotus with static power: color resent, power NOT resent.
+        MockTransport lotusMock = new MockTransport();
+        lotusMock.acceptObservedLotus = true;
+        SyncEngine lotusEngine = SyncEngine.forLotusWithStaticPower(lotusMock, 100);
+        lotusEngine.setEnabled(true);
+        lotusEngine.onState(new AmbientState(255, 50, 29, 100, true));
+        lotusEngine.tick(0, 0);
+        lotusEngine.tick(60, 0);
+        lotusEngine.tick(120, 0);
+        int writesBefore = lotusMock.writes.size();
+        lotusEngine.requestColorResend();
+        lotusEngine.tick(200, 0);
+        check(lotusMock.writes.size() == writesBefore + 1
+                && Arrays.equals(lotusMock.writes.get(lotusMock.writes.size() - 1), LotusE1Frames.color(255, 50, 29)),
+                "lotus requestColorResend sends only color frame");
+    }
+
     public static void main(String[] args) {
+        alertTailAndSyncResend();
         sportBaseColor();
         wifiKeeperPolicy();
         customRgbTemplate();

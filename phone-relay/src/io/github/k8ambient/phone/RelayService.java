@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.SystemClock;
+import io.github.k8ambient.core.AlertTailFilter;
 import io.github.k8ambient.core.AmbientState;
 import io.github.k8ambient.core.ColorTone;
 import io.github.k8ambient.core.CustomLampProfile;
@@ -49,12 +50,19 @@ public final class RelayService extends Service {
     private static final String CHANNEL = "relay";
     private static final long TICK_MS = 25, LINK_TIMEOUT_MS = 30000;
     private static final long STARTUP_FADE_MS = 600;
+    /** Reconnect pacing for lamps: fast while the car is live, gentle while parked so BLE stays healthy. */
+    private static final long LAMP_RETRY_CAR_ON_MS = 3000, LAMP_RETRY_CAR_OFF_MS = 20000;
+    /** Confirming resend for speed-camera alert (0.18 s) and after lamp reconnect (0.9 s). */
+    private static final long ALERT_CONFIRM_RESEND_MS = 180, RECONNECT_CONFIRM_RESEND_MS = 900;
+    private static final SyncEngine.Clock ELAPSED_CLOCK = new SyncEngine.Clock() {
+        public long nowMillis() { return SystemClock.elapsedRealtime(); }
+    };
 
     private final List<Lamp> lamps = new CopyOnWriteArrayList<Lamp>();
     private boolean started;
     private BluetoothAdapter btAdapter;
     private Thread carThread, watchdog;
-    private volatile boolean stopping, reloadThemes;
+    private volatile boolean stopping, reloadThemes, carConnected;
     private volatile BluetoothSocket socket;
     private volatile long lastLineAt;
     private volatile AmbientState lastPushedState;
@@ -79,7 +87,7 @@ public final class RelayService extends Service {
         HueBrightness hue = HueBrightness.NEUTRAL;
         long fadeMs;
         AmbientState lastMapped;
-        boolean cameraWarning, recoveryFade;
+        boolean cameraWarning, recoveryFade, wasConnected;
         long warningOnWrites, warningOffWrites;
 
         final boolean zengge;
@@ -93,12 +101,49 @@ public final class RelayService extends Service {
             this.instant = instant;
             this.customId = customId;
             this.logName = customId != null ? "custom:" + customId : (zengge ? "zengge" : "lotus");
+            engine.setClock(ELAPSED_CLOCK);
+            engine.setMaxRetryDelayMs(carConnected ? LAMP_RETRY_CAR_ON_MS : LAMP_RETRY_CAR_OFF_MS);
             thread = new HandlerThread(name);
             thread.start();
             handler = new Handler(thread.getLooper());
             handler.post(new Runnable() { public void run() { Lamp.this.engine.setEnabled(true); } });
             handler.post(reloadTone);
             handler.post(tick);
+        }
+
+        /** One extra color write shortly after alert start so a dropped no-response packet never leaves one lamp behind. */
+        final Runnable warningResend = new Runnable() {
+            public void run() {
+                if (stopping || !cameraWarning || lastMapped == null || !lastMapped.on) return;
+                engine.requestColorResend();
+                render(SystemClock.elapsedRealtime());
+            }
+        };
+
+        /** One extra color write after reconnect settles, recovering lamps that ignored the first packet at power-on. */
+        final Runnable reconnectResend = new Runnable() {
+            public void run() {
+                if (stopping || !engine.isConnected()) return;
+                engine.requestColorResend();
+                render(SystemClock.elapsedRealtime());
+            }
+        };
+
+        void onCarActive() {
+            handler.post(new Runnable() {
+                public void run() {
+                    engine.setMaxRetryDelayMs(LAMP_RETRY_CAR_ON_MS);
+                    engine.resetRetry();
+                }
+            });
+        }
+
+        void onCarIdle() {
+            handler.post(new Runnable() {
+                public void run() {
+                    engine.setMaxRetryDelayMs(LAMP_RETRY_CAR_OFF_MS);
+                }
+            });
         }
 
         final Runnable tick = new Runnable() {
@@ -119,6 +164,12 @@ public final class RelayService extends Service {
                 RelayStatus.target = RelayStatus.stamp("오류 " + error.getClass().getSimpleName());
                 DiagLog.event("error", logName + " " + error);
             }
+            boolean connectedNow = engine.isConnected();
+            if (connectedNow && !wasConnected) {
+                handler.removeCallbacks(reconnectResend);
+                handler.postDelayed(reconnectResend, RECONNECT_CONFIRM_RESEND_MS);
+            }
+            wasConnected = connectedNow;
             if (zengge && cameraWarning && engine.getSuccessfulWrites() != sentBefore) {
                 if (shown.on) warningOnWrites++;
                 else warningOffWrites++;
@@ -150,9 +201,17 @@ public final class RelayService extends Service {
         void show(final AmbientState state, final boolean warningFrame) {
             handler.post(new Runnable() {
                 public void run() {
-                    // The cached recovery state and the next SML response can have the same target.
-                    if (state.equals(lastMapped) && warningFrame == cameraWarning) return;
                     long now = SystemClock.elapsedRealtime();
+                    // During a steady camera alert (blink off), the car still repeats red-ON every second.
+                    // Refreshing the color frame once per second heals any lamp that missed the first write.
+                    if (state.equals(lastMapped) && warningFrame == cameraWarning) {
+                        if (warningFrame && state.on) {
+                            engine.requestColorResend();
+                            render(now);
+                        }
+                        return;
+                    }
+                    handler.removeCallbacks(warningResend);
                     recoveryFade = !warningFrame && (cameraWarning || (recoveryFade && fader.active(now)));
                     lastMapped = state;
                     cameraWarning = warningFrame;
@@ -160,8 +219,11 @@ public final class RelayService extends Service {
                     // Instant lamps (Zengge / instant custom) send one ordinary color immediately.
                     long duration = warningFrame || (instant && !recoveryFade) ? 0 : fadeMs;
                     fader.target(toned(state), now, duration);
-                    // Keep the engine's write pacing; if still rate-limited, the next tick retries.
-                    if (instant) render(now);
+                    // Send immediately for all lamps on camera alerts so Lotus and Zengge stay in lockstep.
+                    if (instant || warningFrame) render(now);
+                    if (warningFrame && state.on) {
+                        handler.postDelayed(warningResend, ALERT_CONFIRM_RESEND_MS);
+                    }
                 }
             });
         }
@@ -241,6 +303,7 @@ public final class RelayService extends Service {
                 if (device == null || !carAddress.equalsIgnoreCase(device.getAddress())) return;
                 fastRetryUntil = SystemClock.elapsedRealtime() + FAST_WINDOW_MS;
                 DiagLog.event("car", "차량 블루투스 연결 감지 → 즉시 재접속");
+                for (Lamp lamp : lamps) lamp.onCarActive();
                 synchronized (carWake) { carWake.notifyAll(); }
             }
         };
@@ -294,6 +357,7 @@ public final class RelayService extends Service {
         VehicleProfile profile = prefs.vehicleProfile();
         K8LotusMapping mapping = prefs.createMapping();
         DriveModeLight driveLight = prefs.driveModeLight();
+        boolean alertBlink = prefs.alertBlink();
         int driveMode = 0;
         long backoff = 3000;
         while (!stopping) {
@@ -305,12 +369,15 @@ public final class RelayService extends Service {
                 socket = opened;
                 opened.connect();
                 lastLineAt = SystemClock.elapsedRealtime();
+                carConnected = true;
+                for (Lamp lamp : lamps) lamp.onCarActive();
                 RelayStatus.car("연결됨");
                 backoff = 3000;
                 BufferedReader reader = new BufferedReader(new InputStreamReader(opened.getInputStream(), "US-ASCII"));
                 SmlStatus lastNormalStatus = null;
                 // Base color without the My Drive Auto sport red, for the end of a camera alert.
                 SportBaseColor sportBase = new SportBaseColor();
+                AlertTailFilter alertTail = new AlertTailFilter();
                 sportBase.onDriveMode(driveMode);
                 boolean warning = false;
                 String line;
@@ -321,6 +388,7 @@ public final class RelayService extends Service {
                         profile = prefs.vehicleProfile();
                         mapping = prefs.createMapping();
                         driveLight = prefs.driveModeLight();
+                        alertBlink = prefs.alertBlink();
                         if (!warning && lastNormalStatus != null)
                             handleStatus(profile, mapping, driveLight, driveMode, lastNormalStatus, false);
                     }
@@ -347,6 +415,8 @@ public final class RelayService extends Service {
                         DiagLog.event("rx", line.trim());
                         boolean ended = warning && !alert.booleanValue();
                         warning = alert.booleanValue();
+                        if (warning) alertTail.onAlertStart();
+                        else alertTail.onAlertEnd(SystemClock.elapsedRealtime());
                         RelayStatus.target = RelayStatus.stamp(warning ? "과속 카메라 경고 시작" : "과속 카메라 경고 끝");
                         // Restore promptly even if the relay deduplicates the next normal SML.
                         // If we joined mid-alert, wait for the first normal SML instead.
@@ -367,6 +437,18 @@ public final class RelayService extends Service {
                     if (raw == null) continue;
                     DiagLog.event("rx", line.trim());
                     SmlStatus status = SmlStatus.parse(raw);
+                    if (warning) {
+                        alertTail.onAlertStatus(status);
+                    } else if (alertTail.shouldDropPostAlert(status, SystemClock.elapsedRealtime())) {
+                        DiagLog.event("alert", "경고 끝 직후 잔여 빨강 무시");
+                        continue;
+                    }
+                    // 0.5.9: 깜빡임을 끈 경우 경고 중 빨강 켜짐 프레임만 따라가고 꺼짐 프레임은 버린다 → 깜빡이지 않고 빨강 유지.
+                    // (순정 경고 = 빨강 상태 1초 간격 켜짐/꺼짐. 경고 끝 복귀는 위 ALERT 0 처리 그대로.)
+                    if (warning && !alertBlink) {
+                        AmbientState frame = mapping.map(status);
+                        if (frame == null || !frame.on) continue;
+                    }
                     if (!warning) {
                         lastNormalStatus = status;
                         sportBase.onNormalStatus(status);
@@ -382,6 +464,8 @@ public final class RelayService extends Service {
             } catch (IllegalArgumentException error) {
                 RelayStatus.car("차량 주소 오류");
             } finally {
+                carConnected = false;
+                for (Lamp lamp : lamps) lamp.onCarIdle();
                 BluetoothSocket open = socket;
                 socket = null;
                 if (open != null) try { open.close(); } catch (IOException ignored) { }
@@ -418,6 +502,12 @@ public final class RelayService extends Service {
                 + " RGB " + state.red + "," + state.green + "," + state.blue
                 + (warning ? " (경고)" : "") + " 모드 " + VehicleProfile.formatCode(driveMode) + (linked ? " 연동" : "");
         RelayStatus.target = RelayStatus.stamp(target);
+        RelayStatus.currentOn = state.on;
+        RelayStatus.currentR = state.red;
+        RelayStatus.currentG = state.green;
+        RelayStatus.currentB = state.blue;
+        RelayStatus.currentBrightness = state.brightness;
+        RelayStatus.currentWarning = warning;
         DiagLog.event("target", target);
         lastPushedState = state;
         lastPushedWarning = warning;

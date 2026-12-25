@@ -22,6 +22,9 @@ final class RelayStatus {
     static volatile boolean driveLinked;
     static volatile int brightnessRaw = -1;
     static volatile int effectiveMaxRaw = -1;
+    static volatile boolean currentOn;
+    static volatile int currentR, currentG, currentB, currentBrightness;
+    static volatile boolean currentWarning;
 
     private RelayStatus() {}
 
@@ -83,5 +86,8 @@ final class RelayStatus {
         driveLinked = false;
         brightnessRaw = -1;
         effectiveMaxRaw = -1;
+        currentOn = false;
+        currentR = currentG = currentB = currentBrightness = 0;
+        currentWarning = false;
     }
 }

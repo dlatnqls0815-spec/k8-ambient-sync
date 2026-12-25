@@ -157,6 +157,11 @@ final class Prefs {
     void setLamp(String address) { prefs.edit().putString(LAMP, address).apply(); }
     void setPower(boolean value) { prefs.edit().putBoolean(POWER, value).apply(); }
 
+    /** 0.5.8: 과속 카메라 경고 때 순정처럼 사제 조명도 깜빡일지(기본 켬). 끄면 경고 중엔 평소 색 그대로. */
+    static final String ALERT_BLINK = "alertBlink";
+    boolean alertBlink() { return prefs.getBoolean(ALERT_BLINK, true); }
+    void setAlertBlink(boolean value) { prefs.edit().putBoolean(ALERT_BLINK, value).apply(); }
+
     /** Factory drive mode colors (ECO "Refreshing Ocean", SPORT red); SMART uses the user color. */
     static final String DRIVE_ECO = "driveEco", DRIVE_SPORT = "driveSport";
     static final String DEFAULT_ECO = "50,154,158", DEFAULT_SPORT = "255,0,0";

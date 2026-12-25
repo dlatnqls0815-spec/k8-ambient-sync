@@ -1,13 +1,13 @@
 # 인수인계 (Codex·Claude 공용)
 
-기준: **2026-11-20**, 브랜치 `codex/device-evidence`(원격 `dlatnqls0815-spec/k8-ambient-sync`, main 병합·강제 Push 금지).
+기준: **2026-12-25**, 브랜치 `codex/device-evidence`(원격 `dlatnqls0815-spec/k8-ambient-sync`, main 병합·강제 Push 금지).
 이 문서를 먼저 읽고 `AGENTS.md` → `docs/PROGRESS.md`(위쪽이 최신) → `docs/DECISIONS.md` 순으로 본다.
 `NEXT_PARKED_VISIT.md`, 예전 `CLAUDE_HANDOFF.md` 내용, PROGRESS 아래쪽은 **지난 기록**이다(A안 GATT 시험 등은 이미 끝남).
 Codex와 Claude 모두 이 프로젝트 폴더에서 작업한다. 동기화와 세션 교대 절차는 [AGENTS.md](../AGENTS.md)를 따른다.
 
 ## 한 줄 요약
 
-2026-11-20 빌드 후보 **차량 중계 0.4.5(범용성 확인·유지) / 휴대폰 0.5.6(code 24)**은 기존 K8 GL3 HEV 순정 연동과 0.5.5 범용 사제 BLE 조명 등록에 더해, 다른 현대·기아·제네시스 Gen5W 차종에서도 코드 수정 없이 순정 앰비언트를 연동할 수 있도록 차종 프로필(`VehicleProfile`: K8 기본 / EV6·아이오닉5·6 / Gen5W 범용 자동 적응), 밝기 원시값 범위 설정·자동 확장 학습, 수신된 드라이브 모드 코드 원터치 매핑 UI를 추가했다. 새 버전은 실차 확인 전이다.
+2026-12-25 설치 기준 **차량 중계 0.4.6(라디오 CPU 부하 원인 기록기 기본 끔) / 휴대폰 0.5.11(code 29)**은 BLE 재연결 백오프 버그 수정·콜백 간섭 방지·균형 연결 모드로 연결 안정성을 높이고, 과속 단속 시 동시 즉시 전송·확인 재전송·종료 직후 잔여 빨강 차단(`AlertTailFilter`)과 과속 깜빡임 On/Off 설정, 최신 삼성 One UI 7/8 스타일 화면 개편을 반영했다. 실차 주행 재확인은 대기 중이다.
 
 2021 K8 GL3 HEV(Gen5W, Android 4.4.2/API19, NEMESIS 1.16.4)의 순정 앰비언트를 **B안**으로 사제 조명 2개에 동기화하는 데 성공했다:
 차량 NEMESIS 중계(로그 읽기 → 클래식 RFCOMM) → Galaxy 중계 앱 → BLE로 LotusLamp X + Zengge(LEDnetWF).
@@ -22,6 +22,8 @@ A안(헤드유닛 직접 BLE)은 스택에 GATT 클라이언트가 없어 **종�
 | 차량 NEMESIS `k8ambient.relay` · 휴대폰 | **0.4.4 · 0.5.3** (마이 드라이브 스포츠 빨강 옵션, 2026-11-20 05:04 설치, dex md5 `5ea79eb6…2c1894` 확인, 휴대폰 재연결 확인). 옵션 동작은 실차 미확인 | `private/nemesis-relay/k8ambient.relay-0.4.4.zip`, `../../deliverables/k8-ambient-phone-relay-0.5.3.apk` |
 | 차량 NEMESIS `k8ambient.relay` | **0.4.5** (마이 드라이브 RGB를 순정 상태 응답으로 받음, 2026-11-23 06:24 설치, dex md5 `fad87ff6…7681d2` 확인, 중계 1개 실행, 휴대폰 재연결 확인). 휴대폰은 0.5.3 그대로 | `private/nemesis-relay/k8ambient.relay-0.4.5.zip` |
 | 휴대폰 `io.github.k8ambient.phone` | **0.5.7** (code 25, 과속 경고가 끝날 때 스포츠가 이미 끝났으면 스포츠 빨강 대신 기본색으로 복귀, 2026-11-23 20:48 USB 설치, 차량 중계 재연결 확인, 실차 경고 상황은 미확인) | `../../deliverables/k8-ambient-phone-relay-0.5.7.apk` |
+| 차량 NEMESIS `k8ambient.relay` | **0.4.6** (과속 분석용 무필터 기록기 기본 끔, `record.on` 있을 때만 실행, 2026-12-11 14:48 설치) | `private/nemesis-relay/k8ambient.relay-0.4.6.zip` |
+| 휴대폰 `io.github.k8ambient.phone` | **0.5.11** (code 29, 과속 깜빡임 On/Off + BLE 재연결 백오프/콜백 안정화 + 과속 경고 확인 재전송·잔여 빨강 차단 + One UI 화면 개편, 2026-12-25 무선 ADB 설치·정상 기동 확인, 실차 주행 미확인) | `../../deliverables/k8-ambient-phone-relay-0.5.11.apk` |
 
 0.4.4는 시동 점등 페이드, 과속 경고 종료 후 복귀 페이드, Zengge의 평소 색 즉시 전송과 경고 전송 수 표시를 포함한다.
 0.4.6은 시동 직후 차량 재접속 대기(최대 30초)를 없앴다(차량 ACL 연결 시 즉시 재시도). 0.4.5는 시동 뒤 Lotus가 수십 초 반응하지 않던 문제(혼잡 쓰기에 링크를 끊고, 남은 링크에 바로 재연결)를 고쳤다. 시동 재시험은 아직.
