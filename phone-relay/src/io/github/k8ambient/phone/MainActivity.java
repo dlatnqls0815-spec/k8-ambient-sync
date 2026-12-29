@@ -41,8 +41,10 @@ import android.widget.Toast;
 import io.github.k8ambient.core.ColorOrder;
 import io.github.k8ambient.core.CustomLampProfile;
 import io.github.k8ambient.core.CustomRgbTemplate;
+import io.github.k8ambient.core.DayNightBrightness;
 import io.github.k8ambient.core.VehicleProfile;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -71,7 +73,7 @@ public final class MainActivity extends Activity {
     private LinearLayout masterCard;
     private TextView masterTitle, masterSub;
     private Switch masterSwitch;
-    private boolean syncingMaster;
+    private boolean syncingMaster, pendingTonePush;
 
     // Live dashboard card
     private View colorSwatch;
@@ -81,7 +83,7 @@ public final class MainActivity extends Activity {
     private LinearLayout customStatusBox;
 
     // Device rows
-    private OneUiStyle.SettingRow rowCar, rowBasicLamps, rowZenggeOrder, rowManageCustom, rowVehicleProfile;
+    private OneUiStyle.SettingRow rowCar, rowBasicLamps, rowZenggeOrder, rowManageCustom, rowVehicleProfile, rowDayNightMode;
     private EditText themeColor;
     private TextView diagText;
 
@@ -330,6 +332,32 @@ public final class MainActivity extends Activity {
         customStatusBox.setOrientation(LinearLayout.VERTICAL);
         statusBox.addView(customStatusBox);
 
+        LinearLayout actionRow = horizontalRow(st.dp(12));
+        Button resendBtn = st.tonalButton(actionRow, "색·밝기 다시 맞추기", new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!RelayStatus.running) {
+                    toast("먼저 위에서 중계를 켜 주세요");
+                    return;
+                }
+                sendServiceAction(RelayService.ACTION_RESEND_NOW);
+                toast("현재 색·밝기를 조명에 다시 보냈습니다");
+            }
+        });
+        setWeight(resendBtn, 1f, 0, st.dp(4));
+
+        Button reconnectBtn = st.subtleButton(actionRow, "조명 다시 연결", new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!RelayStatus.running) {
+                    toast("먼저 위에서 중계를 켜 주세요");
+                    return;
+                }
+                sendServiceAction(RelayService.ACTION_RECONNECT_LAMPS);
+                toast("조명 블루투스를 끊고 새로 연결합니다 (약 5초 소요)");
+            }
+        });
+        setWeight(reconnectBtn, 1f, st.dp(4), 0);
+        statusBox.addView(actionRow);
+
         card.addView(statusBox);
     }
 
@@ -440,7 +468,33 @@ public final class MainActivity extends Activity {
         slider(mainSliders, "색 전환 속도", Prefs.FADE_MS, 0, 3000, 100, "ms", 0);
         slider(mainSliders, "색 깊이 (감마, 높을수록 진함)", Prefs.GAMMA, 10, 30, 1, "", 0);
         slider(mainSliders, "Lotus 최대 밝기", Prefs.MAX, 5, 50, 1, "%", 0);
+        TextView lotusHint = new TextView(this);
+        lotusHint.setText("권장 15~25% · 너무 높이면 전력 부족으로 조명이 무지개 모드로 초기화될 수 있어요");
+        lotusHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lotusHint.setTextColor(st.textSecondary);
+        lotusHint.setPadding(st.dp(2), 0, st.dp(2), st.dp(6));
+        mainSliders.addView(lotusHint);
         slider(mainSliders, "Zengge 최대 밝기", Prefs.ZENGGE_MAX, 5, 100, 1, "%", 0);
+
+        LinearLayout autoCard = st.card(root);
+        rowDayNightMode = st.settingRow(autoCard, "주간/야간 자동 밝기 연동", dayNightModeSubtitle(), new View.OnClickListener() {
+            public void onClick(View v) { chooseDayNightMode(); }
+        });
+        st.divider(autoCard);
+        LinearLayout autoSliders = new LinearLayout(this);
+        autoSliders.setOrientation(LinearLayout.VERTICAL);
+        autoSliders.setPadding(st.dp(20), st.dp(10), st.dp(20), st.dp(14));
+        slider(autoSliders, "주간 밝기 배율 (낮에 더 밝게)", Prefs.DAY_RATIO,
+                DayNightBrightness.MIN_DAY_RATIO, 180, 5, "%", 0xFFFFB300);
+        slider(autoSliders, "야간 밝기 배율 (밤·터널에서 낮춤)", Prefs.NIGHT_RATIO,
+                DayNightBrightness.MIN_NIGHT_RATIO, DayNightBrightness.MAX_NIGHT_RATIO, 5, "%", 0xFF5C6BC0);
+        TextView autoHint = new TextView(this);
+        autoHint.setText("차량 조도 센서 우선 적용(미수신 시 07~18시 기준 자동 전환) · 주간에도 Lotus 과밝기 주의");
+        autoHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        autoHint.setTextColor(st.textSecondary);
+        autoHint.setPadding(st.dp(2), st.dp(4), st.dp(2), 0);
+        autoSliders.addView(autoHint);
+        autoCard.addView(autoSliders);
 
         LinearLayout detailBox = st.collapsibleCard(root,
                 "세부 색 보정 (RGB 비율 · 색별 밝기)",
@@ -573,6 +627,11 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         ui.removeCallbacks(refresh);
+        ui.removeCallbacks(pushTone);
+        if (pendingTonePush) {
+            pendingTonePush = false;
+            sendServiceAction(RelayService.ACTION_RELOAD_THEMES);
+        }
         super.onPause();
     }
 
@@ -596,6 +655,7 @@ public final class MainActivity extends Activity {
             rowZenggeOrder.subtitle.setText("현재 " + prefs.zenggeOrder().name() + " (빨강·초록이 바뀌어 보이면 GRB)");
         }
         if (rowVehicleProfile != null) rowVehicleProfile.subtitle.setText(prefs.vehicleProfile().name);
+        if (rowDayNightMode != null) rowDayNightMode.subtitle.setText(dayNightModeSubtitle());
         if (rowManageCustom != null) {
             List<CustomLampProfile> all = prefs.customLamps();
             int active = 0;
@@ -640,7 +700,9 @@ public final class MainActivity extends Activity {
                     : "순정 앰비언트 꺼짐");
             String modeText = vp.modeLabel(RelayStatus.driveMode);
             String linkText = RelayStatus.driveLinked ? "모드 연동 켜짐" : "모드 연동 꺼짐";
-            liveColorSub.setText(modeText + " · " + linkText);
+            String dn = RelayStatus.dayNightSummary;
+            liveColorSub.setText(modeText + " · " + linkText
+                    + (dn != null && !"-".equals(dn) && !"꺼짐".equals(dn) ? " · " + dn : ""));
             liveWarningPill.setVisibility(View.GONE);
         } else {
             colorSwatch.setBackground(st.circle(st.cardSubtle, st.dividerColor, 1));
@@ -705,6 +767,7 @@ public final class MainActivity extends Activity {
         s.append("목표 상태: ").append(RelayStatus.target).append('\n');
         s.append("드라이브 모드: ").append(vp.modeLabel(RelayStatus.driveMode))
                 .append(RelayStatus.driveLinked ? " (연동 켜짐)" : " (연동 꺼짐)").append('\n');
+        s.append("자동 밝기 연동: ").append(dayNightModeSubtitle()).append('\n');
         s.append("마이 드라이브: ").append(RelayStatus.myDrive).append('\n');
         s.append("현재 테마: ").append(RelayStatus.themeKey == null ? "직접색 또는 없음" : RelayStatus.themeKey).append('\n');
         s.append("Lotus 패킷: ").append(RelayStatus.packets[RelayStatus.LOTUS])
@@ -734,6 +797,41 @@ public final class MainActivity extends Activity {
 
     static String modeName(int mode) {
         return VehicleProfile.K8_GL3.modeLabel(mode);
+    }
+
+    private String dayNightModeSubtitle() {
+        DayNightBrightness policy = prefs.dayNightBrightness();
+        int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        String active = RelayService.formatDayNightSummary(policy, RelayStatus.carDayNight, hour);
+        if (policy.mode == DayNightBrightness.MODE_OFF) return "꺼짐 (기존 최대 밝기 그대로 사용)";
+        if (policy.mode == DayNightBrightness.MODE_CAR_AUTO) return "차량 조도 우선 · 현재 " + active;
+        return "시간대 기준(07~18시) · 현재 " + active;
+    }
+
+    private void chooseDayNightMode() {
+        final int current = prefs.dayNightMode();
+        String[] labels = {
+                "꺼짐" + (current == DayNightBrightness.MODE_OFF ? "  (현재)" : "")
+                        + "\n  주간/야간 구분 없이 기존 밝기 유지",
+                "차량 조도 우선 (권장)" + (current == DayNightBrightness.MODE_CAR_AUTO ? "  (현재)" : "")
+                        + "\n  차량 자동 밝기 센서 연동 · 미수신 시 07~18시 폴백",
+                "시간대만 사용" + (current == DayNightBrightness.MODE_SCHEDULE ? "  (현재)" : "")
+                        + "\n  차량 신호와 무관하게 07~18시 주간 / 그 외 야간"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("주간/야간 자동 밝기 연동")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        prefs.setDayNightMode(which);
+                        updateDeviceLabels();
+                        notifyProfileChanged();
+                        toast(which == DayNightBrightness.MODE_OFF ? "주간/야간 자동 밝기를 껐습니다"
+                                : which == DayNightBrightness.MODE_CAR_AUTO ? "차량 조도 우선 자동 밝기를 켰습니다"
+                                : "시간대 기준 자동 밝기를 켰습니다");
+                    }
+                })
+                .setNegativeButton("닫기", null)
+                .show();
     }
 
     private void chooseVehicleProfile() {
@@ -853,9 +951,7 @@ public final class MainActivity extends Activity {
     }
 
     private void notifyProfileChanged() {
-        if (RelayStatus.running) {
-            startService(new Intent(this, RelayService.class).setAction(RelayService.ACTION_RELOAD_THEMES));
-        }
+        sendServiceAction(RelayService.ACTION_RELOAD_THEMES);
     }
 
     private void driveColorRow(LinearLayout layout, String label, final String key) {
@@ -1424,9 +1520,7 @@ public final class MainActivity extends Activity {
     }
 
     private void notifyCustomLampsChanged() {
-        if (RelayStatus.running) {
-            startService(new Intent(this, RelayService.class).setAction(RelayService.ACTION_RELOAD_LAMPS));
-        }
+        sendServiceAction(RelayService.ACTION_RELOAD_LAMPS);
     }
 
     private void clearLamp() {
@@ -1486,11 +1580,19 @@ public final class MainActivity extends Activity {
 
     private final Runnable pushTone = new Runnable() {
         public void run() {
-            if (RelayStatus.running) {
-                startService(new Intent(MainActivity.this, RelayService.class).setAction(RelayService.ACTION_RELOAD_THEMES));
-            }
+            pendingTonePush = false;
+            sendServiceAction(RelayService.ACTION_RELOAD_THEMES);
         }
     };
+
+    private void sendServiceAction(String action) {
+        if (!RelayStatus.running) return;
+        try {
+            startService(new Intent(MainActivity.this, RelayService.class).setAction(action));
+        } catch (IllegalStateException ignored) {
+            // Activity moved to background right before a delayed slider flush; service stays running.
+        }
+    }
 
     private void slider(LinearLayout layout, final String label, final String key, final int min, int max,
                         final int step, final String unit, int colorDot) {
@@ -1536,11 +1638,17 @@ public final class MainActivity extends Activity {
                 st.applyBadge(valueBadge, chosen + unit, st.accentSoft, st.accent);
                 if (!fromUser) return;
                 prefs.set(key, chosen);
+                pendingTonePush = true;
                 ui.removeCallbacks(pushTone);
-                ui.postDelayed(pushTone, 150);
+                ui.postDelayed(pushTone, 250);
             }
             public void onStartTrackingTouch(SeekBar seekBar) { }
-            public void onStopTrackingTouch(SeekBar seekBar) { }
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                if (!pendingTonePush) return;
+                ui.removeCallbacks(pushTone);
+                pendingTonePush = false;
+                sendServiceAction(RelayService.ACTION_RELOAD_THEMES);
+            }
         });
         layout.addView(bar);
     }

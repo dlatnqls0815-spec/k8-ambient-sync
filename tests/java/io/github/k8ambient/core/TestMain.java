@@ -1292,7 +1292,160 @@ public final class TestMain {
                 "lotus requestColorResend sends only color frame");
     }
 
+    private static void lotusBrightnessGuardAndResend() {
+        // 1) requestFullResend sends brightness first then static RGB color, without toggling power.
+        MockTransport mock = new MockTransport();
+        mock.acceptObservedLotus = true;
+        SyncEngine lotus = SyncEngine.forLotusWithStaticPower(mock, 100);
+        lotus.setEnabled(true);
+        lotus.onState(new AmbientState(120, 28, 239, 20, true));
+        lotus.tick(0, 0);
+        lotus.tick(60, 0);
+        lotus.tick(120, 0);
+        int baseWrites = mock.writes.size();
+        lotus.requestFullResend();
+        lotus.tick(200, 0);
+        lotus.tick(260, 0);
+        lotus.tick(320, 0);
+        check(mock.writes.size() == baseWrites + 2, "lotus requestFullResend sends exactly 2 frames");
+        check(Arrays.equals(mock.writes.get(baseWrites), LotusE1Frames.brightness(20)),
+                "requestFullResend sends brightness first");
+        check(Arrays.equals(mock.writes.get(baseWrites + 1), LotusE1Frames.color(120, 28, 239)),
+                "requestFullResend sends static color second");
+
+        // 2) setResendColorAfterBrightness(true) follows a brightness-only update with a static RGB write.
+        lotus.setResendColorAfterBrightness(true);
+        lotus.onState(new AmbientState(120, 28, 239, 25, true));
+        int beforeBright = mock.writes.size();
+        lotus.tick(400, 0);
+        lotus.tick(460, 0);
+        lotus.tick(520, 0);
+        check(mock.writes.size() == beforeBright + 2, "brightness change with guard sends brightness + color");
+        check(Arrays.equals(mock.writes.get(beforeBright), LotusE1Frames.brightness(25)),
+                "guarded brightness change writes new brightness first");
+        check(Arrays.equals(mock.writes.get(beforeBright + 1), LotusE1Frames.color(120, 28, 239)),
+                "guarded brightness change re-locks static color second");
+
+        // 3) Default (guard off) sends only the brightness frame on a brightness-only change.
+        lotus.setResendColorAfterBrightness(false);
+        lotus.onState(new AmbientState(120, 28, 239, 22, true));
+        int beforeUnguarded = mock.writes.size();
+        lotus.tick(600, 0);
+        lotus.tick(660, 0);
+        check(mock.writes.size() == beforeUnguarded + 1
+                && Arrays.equals(mock.writes.get(beforeUnguarded), LotusE1Frames.brightness(22)),
+                "default Lotus engine sends only brightness when guard is off");
+
+        // 4) ON state with tiny brightness never underflows to 0% on Lotus.
+        MockTransport minMock = new MockTransport();
+        minMock.acceptObservedLotus = true;
+        SyncEngine minLotus = SyncEngine.forObservedLotus(minMock, 20);
+        minLotus.setEnabled(true);
+        minLotus.onState(new AmbientState(120, 28, 239, 1, true)); // (1 * 20 + 50) / 100 == 0 -> clamped to 1
+        minLotus.tick(0, 0);
+        minLotus.tick(60, 0);
+        boolean sawBright1 = false, sawBright0 = false;
+        for (byte[] p : minMock.writes) {
+            if (Arrays.equals(p, LotusE1Frames.brightness(1))) sawBright1 = true;
+            if (Arrays.equals(p, LotusE1Frames.brightness(0))) sawBright0 = true;
+        }
+        check(sawBright1 && !sawBright0, "Lotus ON brightness clamps 0 underflow to 1%");
+
+        // 5) Zengge requestFullResend sends one scaled color frame.
+        MockTransport zMock = new MockTransport();
+        zMock.acceptObservedLotus = true;
+        SyncEngine zEngine = SyncEngine.forScaledColor(zMock, new ZenggeFrames.Codec(ColorOrder.GRB), 100);
+        zEngine.setEnabled(true);
+        zEngine.onState(new AmbientState(100, 200, 50, 80, true));
+        zEngine.tick(0, 0);
+        int zBefore = zMock.writes.size();
+        zEngine.requestFullResend();
+        zEngine.tick(60, 0);
+        check(zMock.writes.size() == zBefore + 1, "Zengge requestFullResend writes one color frame");
+
+        // 6) requestReconnect drops an active link and immediately reconnects + resends cleanly.
+        MockTransport rMock = new MockTransport();
+        rMock.acceptObservedLotus = true;
+        SyncEngine rEngine = SyncEngine.forLotusWithStaticPower(rMock, 100);
+        rEngine.setEnabled(true);
+        rEngine.onState(new AmbientState(120, 28, 239, 16, true));
+        rEngine.tick(0, 0);
+        rEngine.tick(60, 0);
+        rEngine.tick(120, 0);
+        check(rEngine.isConnected() && rEngine.getConnectionAttempts() == 1, "initial Lotus link ready");
+        int rWritesBefore = rMock.writes.size();
+        rEngine.requestReconnect();
+        check(!rEngine.isConnected() && !rMock.connected, "requestReconnect disconnects active transport");
+        rEngine.tick(180, 0);
+        rEngine.tick(240, 0);
+        rEngine.tick(300, 0);
+        check(rEngine.isConnected() && rEngine.getConnectionAttempts() == 2, "next tick reconnects immediately");
+        check(rMock.writes.size() >= rWritesBefore + 3, "reconnected Lotus resends power, brightness, and color");
+
+        zEngine.requestReconnect();
+        check(!zEngine.isConnected() && !zMock.connected, "Zengge requestReconnect disconnects transport");
+        int zAfterDisconnect = zMock.writes.size();
+        zEngine.tick(120, 0);
+        check(zEngine.isConnected() && zMock.writes.size() == zAfterDisconnect + 1,
+                "Zengge reconnects immediately and resends static color");
+    }
+
+    private static void dayNightProtocolAndBrightness() {
+        // Protocol encode/decode & decodeLine compatibility
+        check(RelayProtocol.DAYNIGHT_DAY.equals(RelayProtocol.encodeDayNight(true)), "encode DAY");
+        check(RelayProtocol.DAYNIGHT_NIGHT.equals(RelayProtocol.encodeDayNight(false)), "encode NIGHT");
+        check(Boolean.TRUE.equals(RelayProtocol.decodeDayNight("DAYNIGHT 1")), "decode DAY");
+        check(Boolean.FALSE.equals(RelayProtocol.decodeDayNight("DAYNIGHT 0\n")), "decode NIGHT");
+        check(RelayProtocol.decodeDayNight("DAYNIGHT 2") == null, "reject invalid DAYNIGHT");
+        check(RelayProtocol.decodeLine("DAYNIGHT 1") == null && RelayProtocol.decodeLine("DAYNIGHT 0") == null,
+                "decodeLine ignores valid DAYNIGHT lines");
+
+        // VideoSetupService log parsing (confirmed K8 GL3 HEV: true/[1] = DAY, false/[0]/[2] = NIGHT)
+        check(Boolean.TRUE.equals(RelayProtocol.parseDayNightLogLine(
+                "12-03 15:15:53.120 D/VideoSetupService( 692): [MSG_ILLUMINATE_CHANGED] illumi: true, mIlluminateStatus: false")),
+                "parse MSG_ILLUMINATE_CHANGED DAY");
+        check(Boolean.FALSE.equals(RelayProtocol.parseDayNightLogLine(
+                "12-03 15:15:20.040 D/VideoSetupService( 692): [MSG_ILLUMINATE_CHANGED] illumi: false, mIlluminateStatus: true")),
+                "parse MSG_ILLUMINATE_CHANGED NIGHT");
+        check(Boolean.TRUE.equals(RelayProtocol.parseDayNightLogLine(
+                "12-03 15:15:53.100 D/VideoSetupService( 692): [on2wayDayNightInfo]state = [1]")),
+                "parse on2wayDayNightInfo DAY");
+        check(Boolean.FALSE.equals(RelayProtocol.parseDayNightLogLine(
+                "12-03 15:15:20.010 D/VideoSetupService( 692): [on2wayDayNightInfo]state = [0]")),
+                "parse on2wayDayNightInfo NIGHT (0)");
+        check(Boolean.FALSE.equals(RelayProtocol.parseDayNightLogLine(
+                "12-03 15:15:20.010 D/VideoSetupService( 692): [on2wayDayNightInfo]state = [2]")),
+                "parse on2wayDayNightInfo NIGHT (2)");
+        check(RelayProtocol.parseDayNightLogLine("12-03 15:15:20.010 D/VideoSetupService( 692): unrelated") == null,
+                "unrelated VideoSetupService line ignored");
+
+        // DayNightBrightness policy & clamping
+        AmbientState base = new AmbientState(120, 28, 239, 20, true);
+        DayNightBrightness auto = new DayNightBrightness(DayNightBrightness.MODE_CAR_AUTO, 125, 50, 7, 18);
+        check(auto.apply(base, Boolean.TRUE, 22).brightness == 25, "car DAY overrides night hour (+25%)");
+        check(auto.apply(base, Boolean.FALSE, 13).brightness == 10, "car NIGHT (tunnel) overrides day hour (50%)");
+        check(auto.usingCarSignal(Boolean.TRUE) && !auto.usingCarSignal(null), "car signal source detection");
+        check(auto.apply(base, null, 13).brightness == 25, "fallback schedule DAY at 13:00");
+        check(auto.apply(base, null, 22).brightness == 10, "fallback schedule NIGHT at 22:00");
+        check(auto.apply(base, null, 6).brightness == 10 && auto.apply(base, null, 7).brightness == 25,
+                "schedule boundary 06:59 night / 07:00 day");
+
+        DayNightBrightness sched = new DayNightBrightness(DayNightBrightness.MODE_SCHEDULE, 150, 50, 7, 18);
+        check(sched.apply(base, Boolean.FALSE, 13).brightness == 30, "schedule mode ignores car signal");
+        check(DayNightBrightness.OFF.apply(base, Boolean.FALSE, 22).equals(base), "OFF mode leaves brightness unchanged");
+
+        AmbientState dimOn = new AmbientState(120, 28, 239, 1, true);
+        check(auto.apply(dimOn, Boolean.FALSE, 22).brightness == 1, "ON brightness never underflows to 0%");
+        AmbientState brightOn = new AmbientState(120, 28, 239, 90, true);
+        check(auto.apply(brightOn, Boolean.TRUE, 12).brightness == 100, "ON brightness caps at 100%");
+        AmbientState off = new AmbientState(120, 28, 239, 0, false);
+        check(!auto.apply(off, Boolean.TRUE, 12).on && auto.apply(off, Boolean.TRUE, 12).brightness == 0,
+                "OFF state stays OFF");
+    }
+
     public static void main(String[] args) {
+        dayNightProtocolAndBrightness();
+        lotusBrightnessGuardAndResend();
         alertTailAndSyncResend();
         sportBaseColor();
         wifiKeeperPolicy();

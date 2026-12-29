@@ -22,12 +22,15 @@ public final class RelayProtocol {
     public static final String PING = "PING";
     static final int MAX_STATUS_BYTES = 32;
     public static final String ALERT_ON = "ALERT 1", ALERT_OFF = "ALERT 0";
+    public static final String DAYNIGHT_DAY = "DAYNIGHT 1", DAYNIGHT_NIGHT = "DAYNIGHT 0";
     private static final String LOG_MARKER = "SYS_SML_STATUS_M_RESP:";
     public static final String MODE_PREFIX = "MODE ";
     public static final String MYDRIVE_PREFIX = "MYDRIVE ";
     private static final String DRIVE_MODE_MARKER = "SYS_DRIVE_MODE_DATA_M_RESP:";
     private static final String MYDRIVE_MARKER = "mIndividualModeFeedback:";
     private static final String ALERT_ACTION = "NaviCameraAlertState", ALERT_FIELD = "mTempCameraAlertState :";
+    private static final String ILLUMI_CHANGED_MARKER = "[MSG_ILLUMINATE_CHANGED] illumi:";
+    private static final String TWO_WAY_DAYNIGHT_MARKER = "[on2wayDayNightInfo]state = [";
 
     private RelayProtocol() {}
 
@@ -79,6 +82,7 @@ public final class RelayProtocol {
         if (line == null) throw new IllegalArgumentException("Missing line");
         String text = line.trim();
         if (HELLO.equals(text) || PING.equals(text) || ALERT_ON.equals(text) || ALERT_OFF.equals(text)
+                || DAYNIGHT_DAY.equals(text) || DAYNIGHT_NIGHT.equals(text)
                 || decodeDriveMode(text) != null || decodeMyDrive(text) != null) return null;
         if (!text.startsWith("SML ")) throw new IllegalArgumentException("Unknown relay line");
         String hex = text.substring(4);
@@ -216,6 +220,48 @@ public final class RelayProtocol {
         String text = line.trim();
         if (ALERT_ON.equals(text)) return Boolean.TRUE;
         if (ALERT_OFF.equals(text)) return Boolean.FALSE;
+        return null;
+    }
+
+    /** Encodes the car illumination day/night state ({@code DAYNIGHT 1} = DAY, {@code DAYNIGHT 0} = NIGHT). */
+    public static String encodeDayNight(boolean day) {
+        return day ? DAYNIGHT_DAY : DAYNIGHT_NIGHT;
+    }
+
+    /** TRUE for {@code DAYNIGHT 1} (DAY), FALSE for {@code DAYNIGHT 0} (NIGHT), null otherwise. */
+    public static Boolean decodeDayNight(String line) {
+        if (line == null) return null;
+        String text = line.trim();
+        if (DAYNIGHT_DAY.equals(text)) return Boolean.TRUE;
+        if (DAYNIGHT_NIGHT.equals(text)) return Boolean.FALSE;
+        return null;
+    }
+
+    /**
+     * Parses K8 {@code VideoSetupService} day/night illumination log lines (confirmed on K8 GL3 HEV:
+     * {@code illumi: true} / 2-way state {@code [1]} = DAY, {@code illumi: false} / state {@code [0]}/{@code [2]} = NIGHT).
+     * Returns {@code TRUE} for DAY, {@code FALSE} for NIGHT, or {@code null} for unrelated lines.
+     */
+    public static Boolean parseDayNightLogLine(String line) {
+        if (line == null) return null;
+        int at = line.indexOf(ILLUMI_CHANGED_MARKER);
+        if (at >= 0) {
+            String rest = line.substring(at + ILLUMI_CHANGED_MARKER.length()).trim();
+            if (rest.startsWith("true") && (rest.length() == 4 || !Character.isLetterOrDigit(rest.charAt(4))))
+                return Boolean.TRUE;
+            if (rest.startsWith("false") && (rest.length() == 5 || !Character.isLetterOrDigit(rest.charAt(5))))
+                return Boolean.FALSE;
+            return null;
+        }
+        at = line.indexOf(TWO_WAY_DAYNIGHT_MARKER);
+        if (at >= 0) {
+            String rest = line.substring(at + TWO_WAY_DAYNIGHT_MARKER.length()).trim();
+            int end = rest.indexOf(']');
+            if (end <= 0) return null;
+            String val = rest.substring(0, end).trim();
+            if ("1".equals(val)) return Boolean.TRUE;
+            if ("0".equals(val) || "2".equals(val)) return Boolean.FALSE;
+        }
         return null;
     }
 

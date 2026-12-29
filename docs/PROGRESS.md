@@ -1,5 +1,56 @@
 # 진행 상황
 
+## 차량 중계 0.4.8 · 휴대폰 0.5.14(좀비 BLE 강제 재연결 · 주차 절전 · TX 진단 · 주행 중 조도 폴링) 설치·배치 — 2026-12-28 (Gemini)
+
+- 사용자 보고: 12-28 낮(`12:20~12:37`) 주행에서 차량·조명 연결은 정상으로 보였지만 Lotus·Zengge 두 조명 모두 이전 보라색 고정·무반응이었고, 앱 재시작 없이 같은 날 저녁(`18:49`) 주행에서는 정상 작동(`Lotus 552패킷`, `Zengge 96패킷`, `야간 45% (차량 조도)`).
+- 분석(`relay-events.log`, `dumpstate`, `상세 진단 정보`):
+  - 주차 중(차량 미연결)에도 15시간 40분 동안 30초마다 `connectGatt()`를 3,600회 이상 반복하며 BLE 스택(`gatt_if 213/214`)을 회전시켰고, 시동·헤드유닛 연결보다 6초 먼저(`12:20:20`, Deep Doze 상태) 두 조명이 먼저 연결됨.
+  - `WRITE_TYPE_NO_RESPONSE` 기반 연결이 무반응(좀비) 상태가 돼도 기존 `지금 색·밝기 다시 맞추기` 버튼은 동일 `BluetoothGatt` 핸들에 재전송만 수행해 복구할 수 없었음.
+  - 추가 확인 버그: `GattTransport.connect()` 초기 콜백 레이스 가능성, `RelayService.Lamp.tick` 60초 체크 후 `now` 미갱신으로 인한 `Clock must be monotonic` 위험, 차량 연결 종료 시 `carDayNight` 잔류, `CarRelay 0.4.7` 부팅 후 `VideoSetupService:D` 필터만 감시해 주행 중 터널/지하주차장 전환 누락 가능성.
+- 수정:
+  - 코어(Java 7): `SyncEngine.requestReconnect()` 추가(현재 BLE 연결 즉시 해제 + 전송 캐시·백오프 초기화 후 새 세션 재연결). `TestMain` 단위 테스트 6건 추가.
+  - 휴대폰 앱(`phone-relay` 0.5.14, code 32):
+    - `GattTransport`: `connectGatt()` 초기 콜백 레이스 방지(`connecting`·`retiredGatt`), 쓰기 방식(`noResp`/`resp`, `props`) 및 세션 첫 3회·10초 간격 `tx`·세션 종료 총 전송 수 `DiagLog` 기록.
+    - `RelayService`: 주차 중 백오프 20초→60초 완화(차량 연결·ACL 시 즉시 3초 고속 복귀), 차량 연결 직후 기존 조명 1회 전체 재전송, `ACTION_RECONNECT_LAMPS` 강제 BLE 재연결, `Lamp.tick` `dayNightApply` 후 `now` 갱신, 차량 연결 종료 시 `carDayNight` 초기화.
+    - `MainActivity`: 상태 카드에 `색·밝기 다시 맞추기`와 **`조명 다시 연결`**(BLE 끊고 재접속) 나란히 배치.
+  - 차량 중계(`car-relay` 0.4.8, 읽기 전용): `VideoSetupService:V` 로그 필터 보강 + 3초 주기 읽기 전용 `IVideoSetupService.getIlluminateStatus()` 폴링 스레드(`daynight-poll`) 추가(차량 명령 0건).
+- 검사·빌드·설치:
+  - Java 코어 **541**(+6), 호스트 14, 진단 37, 프로브 24, API 19 컴파일, Python 75 통과·1 건너뜀(`test_usb_collector.py` 제외).
+  - 휴대폰 `0.5.14`(code 32): `apk_sha256` `71067258…bdf0b` (`apksigner verify` v3 통과) → `../../deliverables/k8-ambient-phone-relay-0.5.14.apk`, 무선 ADB 설치(`Success`), 포그라운드 서비스(`0.5.14`) 자동 재시작·크래시 0건 확인.
+  - 차량 `0.4.8`: `dex_sha256` `a9bd4092…5b62`(DEX·ZIP 일치), `zip_sha256` `3a55fe9f…af15` → `../../deliverables/k8ambient.relay-0.4.8.zip` 및 USB `E:\packages\k8ambient.relay-0.4.8.zip` (`NEMESIS.data` `[package.2]` 갱신·SHA-256 일치 확인).
+- 다음: 정차 상태에서 USB로 `K8 Ambient Relay 0.4.8` 업데이트 설치, 실차에서 터널/지하주차장 3초 내 주간↔야간 전환 및 무반응 시 `조명 다시 연결` 동작·`relay-events.log`의 `tx` 기록 확인.
+
+## 차량 중계 0.4.7 · 휴대폰 0.5.13(주간/야간 자동 밝기 연동 — 차량 조도 우선 + 시간대 폴백) 빌드 완료 — 2026-12-27 (Gemini)
+
+- 사용자 요청: 차량 시스템 정보·로그에 남아 있는 자동 밝기 신호를 연동해 낮에는 앰비언트가 더 잘 보이게 더 밝게, 밤에는 밝기를 낮추고 싶음.
+- 조사 근거(`automotive-service.dex`, `automotive.dex`, `k8-ccnc-home-theme` 2026-12-03/05 실차 검증):
+  - 차량 2-way 광센서 기반 `VideoSetupService`의 주간/야간 상태(`mIlluminateStatus == true` / `SYSTEM_STATE_ILLUMINATE_ON` = 주간, `false` / `OFF` = 야간, `[MSG_ILLUMINATE_CHANGED] illumi: true/false`, `[on2wayDayNightInfo]state = [1/0/2]`)가 터널·지하주차장·해질녘에 내비보다 0.4초 빠르게 반응하고 자체 히스테리시스로 깜빡임이 없음.
+  - 연속 조도/화면 밝기 원시값은 가로등·그늘마다 BLE 밝기 패킷이 연사되어 Lotus 안정성에 불리하므로 2단계 주간/야간 + 2초 디바운스 방식 채택.
+- 수정:
+  - 코어(Java 7): `RelayProtocol`에 `DAYNIGHT 1`(주간)/`DAYNIGHT 0`(야간) 및 `VideoSetupService` 로그 파서(`parseDayNightLogLine`) 추가(기존 `decodeLine` 하위 호환). `DayNightBrightness` 추가(`OFF` / `CAR_AUTO` 차량 조도 우선 + 07~18시 폴백 / `SCHEDULE` 시간대 전용, 주간 100~200%·야간 20~100%, ON 최소 1%·최대 100% 클램프). `TestMain` 단위 테스트 23건 추가.
+  - 차량 중계(`car-relay` 0.4.7, 읽기 전용): `logcat` 필터에 `VideoSetupService:D` 추가(무필터 금지 유지), 부팅 시 1회 읽기 전용 `IVideoSetupService.getIlluminateStatus()` 조회(`isNewLightSensorOn()` 참일 때만, 실패 시 자동 폴백) + `relay.log`의 `daynight 1/0` 복원 + `DAYNIGHT 1/0` 스트리밍.
+  - 휴대폰 앱(`phone-relay` 0.5.13, code 31): `Prefs`·`RelayStatus`·`RelayService`에 `DAYNIGHT` 수신(2초 디바운스 부드러운 전환, 분 단위 시간대 폴백 체크) 및 `MainActivity` One UI 카드(`주간/야간 자동 밝기 연동` 모드 선택 + 주간/야간 배율 슬라이더 + 상단 대시보드·진단 표시) 추가. `0.5.12`의 Lotus 밝기→단색 자동 재고정·ON 최소 1%·15초 단색 워치독 유지.
+- 검사·빌드: Java 코어 **535**(+23), 호스트 14, 진단 37, 프로브 24, 차량 중계 API 19 컴파일, Python 75 통과·1 건너뜀(`test_usb_collector.py`는 이 PC 셸 환경 지연으로 별도 제외).
+  - 차량 중계 `0.4.7`: `dex_sha256` `c0170602…eb69c5`(DEX·ZIP 일치 확인), `zip_sha256` `ba1d3bee…cb2095f` → `../../deliverables/k8ambient.relay-0.4.7.zip`.
+  - 휴대폰 앱 `0.5.13`(code 31): `apk_sha256` `daa11de3…f35a3fe` (`apksigner verify` 통과) → `../../deliverables/k8-ambient-phone-relay-0.5.13.apk`.
+- 설치·배치(2026-12-27 20:30):
+  - 휴대폰 `0.5.13`(code 31) 유선 ADB 설치(`Success`), `MainActivity` 정상 기동(117ms, 크래시 0건), `RelayService` 포그라운드 자동 재시작 확인.
+  - 차량 `0.4.7`을 USB(`E:\packages\k8ambient.relay-0.4.7.zip`, SHA-256 일치 확인)에 복사하고 기존 `E:\NEMESIS.data`(`type=list`)를 보존한 채 `[package.2]`로 등록 완료.
+- 다음: 차량 정차 상태에서 USB로 `K8 Ambient Relay 0.4.7` 업데이트 설치(기존 `0.4.6`의 잔여 `logcat` 프로세스는 재부팅 시 정리됨), 실차에서 주간/야간·터널 자동 밝기 전환 및 Lotus 안정성 확인.
+
+## 휴대폰 0.5.12(Lotus 밝기 조절 후 무지개·흐름 모드 이탈 방지 및 자동 복구) 빌드 완료 — 2026-12-25 (Gemini)
+
+- 사용자 보고: `K8 앰비언트` 앱 슬라이더에서 밝기를 조절한 뒤 **Lotus 조명만** 연동이 풀리며 무지개 색·흐름 모드로 전환됨(Zengge 정상).
+- 원인 분석:
+  - Zengge는 밝기를 RGB에 곱해 항상 단색 프레임을 보내지만, Lotus는 `reloadTone` 시 밝기 프레임(`7e 04 01 LV`)만 단독 전송.
+  - 켜짐 상태에서 낮은 밝기 반올림이 `0%`로 떨어질 여지가 있었고, 슬라이더 드래그 중 150ms 연속 전송 + `onPause()` 미정리(`BackgroundServiceStartNotAllowedException` 위험) 존재.
+  - 밝기 상승으로 인한 Lotus 컨트롤러 순간 재부팅(부팅 무지개 웰컴 애니메이션 중 초기 BLE 무시) 또는 BLE 유지 중 MCU 모드 이탈 시, 기존 0.9초 1회 색상 재전송 이후 `SyncEngine`이 영구 침묵해 무지개 모드가 풀리지 않음.
+- 수정:
+  - 코어(Java 7): `SyncEngine`에 `requestFullResend()`(밝기 먼저 → 50ms 뒤 단색 RGB), `setResendColorAfterBrightness(boolean)`(Lotus 밝기 쓰기 직후 단색 RGB 자동 후속 전송), 켜짐 상태 `0%` → 최소 `1%` 하한 보정 추가. `TestMain` 단위 테스트 9건 추가.
+  - `RelayService`: Lotus 엔진에 `setResendColorAfterBrightness(true)` 적용, `toned()` ON 최소 1% 보정, `reloadTone` 시 `requestFullResend()` 및 `DiagLog("tone", ...)` 기록, 재연결 후 `0.9초` + `2.5초` 2단계 전체 재전송, 차량 연결 중 Lotus 15초 주기 단색 유지 워치독, 수동 재전송 액션(`ACTION_RESEND_NOW`) 추가.
+  - `MainActivity`: 슬라이더 디바운스 `250ms` + 손 뗄 때 즉시 반영 + `onPause()` 안전 플러시, `Lotus 최대 밝기` 권장 범위(15~25%) 안내, 상태 카드에 `지금 색·밝기 다시 맞추기` 버튼 추가.
+- 검사·빌드: `tools/check.py` 통과(코어 **512**, Python 90·1 건너뜀, 호스트 14, 진단 37, 프로브 24, API 19 컴파일). APK `0.5.12`(code 30, sha256 `c226c6c9…06ab2a`) → `../../deliverables/k8-ambient-phone-relay-0.5.12.apk`. 휴대폰 ADB 미연결 상태로 설치·실차 확인 대기.
+
 ## 휴대폰 0.5.10(연결 안정화 · 과속단속 동기화 보강 · One UI 개편) 설치 — 2026-12-25 (Gemini)
 
 - 사용자 보고: (1) 주행 중 엠비언트 연결이 끊겨 기본색으로 바뀌고 계속 연결이 안 되는 경우가 있음, (2) 과속 단속 시 대시보드와 문 중 한쪽이 빨간색으로 안 바뀌는 경우가 있음(스포츠 모드 전환은 정상), (3) 앱 가독성이 떨어져 최신 One UI 스타일로 디자인 개편 요청.

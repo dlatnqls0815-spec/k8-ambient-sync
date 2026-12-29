@@ -75,16 +75,19 @@ final class GattTransport implements SyncEngine.Transport {
     private final UUID serviceId, writeId, notifyId;
     private final int minMtu;
     private final boolean writeWithResponse;
+    private static final long TX_LOG_INTERVAL_MS = 10000;
+    private static final int TX_LOG_INITIAL = 3;
+
     private final Object lock = new Object();
-    private BluetoothGatt gatt;
+    private BluetoothGatt gatt, retiredGatt;
     private BluetoothGattCharacteristic characteristic;
     private int effectiveWriteType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
     private volatile boolean ready;
     private int state = -1, discoverStatus = -1, writeStatus = -1;
     private int mtu, consecutiveFailures;
     /** System.currentTimeMillis() before which a new connection would reuse the old link. */
-    private long freshLinkAfter;
-    private boolean discovered, writeDone, descriptorDone;
+    private long freshLinkAfter, sessionWrites, lastTxLogAt;
+    private boolean connecting, discovered, writeDone, descriptorDone;
 
     private GattTransport(Context context, BluetoothAdapter adapter, String address, int slot, String customId,
                           UUID serviceId, UUID writeId, UUID notifyId, int minMtu, boolean writeWithResponse) {
@@ -117,7 +120,13 @@ final class GattTransport implements SyncEngine.Transport {
     private final BluetoothGattCallback callback = new BluetoothGattCallback() {
         @Override public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
             synchronized (lock) {
-                if (g != gatt) return;
+                if (g != gatt) {
+                    if (connecting && gatt == null && g != retiredGatt) {
+                        gatt = g;
+                    } else {
+                        return;
+                    }
+                }
                 state = newState;
                 if (newState != BluetoothProfile.STATE_CONNECTED) ready = false;
                 lock.notifyAll();
@@ -178,11 +187,21 @@ final class GattTransport implements SyncEngine.Transport {
                 state = -1;
                 discovered = false;
                 mtu = 0;
+                connecting = true;
             }
             BluetoothGatt opened = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE);
-            if (opened == null) throw new IOException("connectGatt returned null");
+            if (opened == null) {
+                synchronized (lock) { connecting = false; }
+                throw new IOException("connectGatt returned null");
+            }
             synchronized (lock) {
-                gatt = opened;
+                connecting = false;
+                if (gatt == null) {
+                    gatt = opened;
+                } else if (gatt != opened) {
+                    gatt = opened;
+                    state = -1;
+                }
                 await(CONNECT_MS, new Done() { public boolean done() { return state >= 0; } });
                 if (state != BluetoothProfile.STATE_CONNECTED) throw new IOException("connect failed");
             }
@@ -222,10 +241,14 @@ final class GattTransport implements SyncEngine.Transport {
             characteristic = found;
             ready = true;
             consecutiveFailures = 0;
+            sessionWrites = 0;
+            lastTxLogAt = 0;
             synchronized (lock) {
+                String mode = effectiveWriteType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE ? "noResp" : "resp";
                 reportStatus(minMtu <= 0 ? "준비됨"
                         : mtu >= minMtu ? "준비됨 (MTU " + mtu + ")"
                         : mtu > 0 ? "MTU 부족 (" + mtu + ")" : "준비됨 (MTU 미확인)");
+                DiagLog.event(logTag(), "쓰기방식 " + mode + " props=0x" + Integer.toHexString(found.getProperties()));
             }
         } catch (SecurityException error) {
             closeGatt();
@@ -298,6 +321,18 @@ final class GattTransport implements SyncEngine.Transport {
             try { Thread.sleep(20L * (attempt + 1)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("interrupted"); }
         }
         reportSent(packet);
+        sessionWrites++;
+        long nowMs = System.currentTimeMillis();
+        if (sessionWrites <= TX_LOG_INITIAL || nowMs - lastTxLogAt >= TX_LOG_INTERVAL_MS) {
+            lastTxLogAt = nowMs;
+            DiagLog.event(logTag(), "tx #" + sessionWrites + " " + toHex(packet));
+        }
+    }
+
+    private static String toHex(byte[] packet) {
+        StringBuilder sb = new StringBuilder(packet.length * 2);
+        for (byte b : packet) sb.append(String.format("%02x", b & 0xff));
+        return sb.toString();
     }
 
     /** Records why a write failed (the engine then reconnects silently). */
@@ -313,14 +348,23 @@ final class GattTransport implements SyncEngine.Transport {
     private void closeGatt() {
         ready = false;
         characteristic = null;
-        BluetoothGatt old = gatt;
-        gatt = null;
-        if (old == null) return;
+        BluetoothGatt old;
+        long totalWrites;
         synchronized (lock) {
+            connecting = false;
+            old = gatt;
+            gatt = null;
+            if (old != null) retiredGatt = old;
+            totalWrites = sessionWrites;
+            sessionWrites = 0;
             // Closing a link that is still up: the next connect must wait until Android drops it.
             // A link the lamp already lost (power off at ignition) can be reconnected at once.
-            if (state == BluetoothProfile.STATE_CONNECTED) freshLinkAfter = System.currentTimeMillis() + FRESH_LINK_WAIT_MS;
+            if (old != null && state == BluetoothProfile.STATE_CONNECTED) {
+                freshLinkAfter = System.currentTimeMillis() + FRESH_LINK_WAIT_MS;
+            }
         }
+        if (totalWrites > 0) DiagLog.event(logTag(), "세션 종료 (총 전송 " + totalWrites + "회)");
+        if (old == null) return;
         try { old.disconnect(); } catch (SecurityException ignored) { }
         try { old.close(); } catch (SecurityException ignored) { }
     }

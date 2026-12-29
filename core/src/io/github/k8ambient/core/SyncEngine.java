@@ -31,7 +31,7 @@ public final class SyncEngine {
     private final ColorCodec codec;
     private Clock clock;
     private AmbientState desired;
-    private boolean enabled, hadConnection, lastDataWasColor;
+    private boolean enabled, hadConnection, lastDataWasColor, resendColorAfterBrightness;
     private Boolean sentOn;
     private int sentRed = -1, sentGreen = -1, sentBlue = -1, sentBrightness = -1;
     private long lastTick = -1, lastAttempt = -1, retryAt, retryDelay = 100, maxRetryDelay = 5000;
@@ -137,6 +137,32 @@ public final class SyncEngine {
         sentRed = sentGreen = sentBlue = -1;
     }
 
+    /** Forces brightness then static color to be resent without toggling power or restarting startup fade. */
+    public void requestFullResend() {
+        sentRed = sentGreen = sentBlue = sentBrightness = -1;
+        lastDataWasColor = true;
+    }
+
+    /**
+     * Drops the current transport link and schedules an immediate fresh reconnect with full resend.
+     * Useful when a write-without-response BLE session appears connected locally but the lamp stopped reacting.
+     */
+    public void requestReconnect() {
+        hadConnection = false;
+        forgetSent();
+        retryAt = 0;
+        retryDelay = 100;
+        if (transport.connected()) {
+            try { transport.disconnect(); }
+            catch (IOException ignored) { }
+        }
+    }
+
+    /** When enabled, every Lotus brightness write is followed by a static RGB write so solid-color mode stays locked. */
+    public void setResendColorAfterBrightness(boolean enabled) {
+        resendColorAfterBrightness = enabled;
+    }
+
     /** True once connected and ready to send frames. */
     public boolean isConnected() {
         return hadConnection && transport.connected();
@@ -184,6 +210,9 @@ public final class SyncEngine {
         AmbientState target = desired;
         // The input must already be normalized; this is not a K8 raw-value conversion.
         int targetBrightness = (target.brightness * maximumBrightness + 50) / 100;
+        if (observedLotus && target.on && target.brightness > 0 && targetBrightness == 0) {
+            targetBrightness = 1;
+        }
         if (!target.on) {
             resetStartup();
         } else if (startupFadeMillis == 0) {
@@ -259,6 +288,9 @@ public final class SyncEngine {
             } else {
                 lastDataWasColor = false;
                 sentBrightness = targetBrightness;
+                if (resendColorAfterBrightness && observedLotus && startupComplete && sentRed >= 0) {
+                    sentRed = sentGreen = sentBlue = -1;
+                }
             }
         } catch (IOException ignored) {
             failed(nowAfterCall(monotonicMillis));

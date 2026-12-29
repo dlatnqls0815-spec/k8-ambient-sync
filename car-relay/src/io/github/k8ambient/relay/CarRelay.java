@@ -33,7 +33,7 @@ import java.util.regex.Pattern;
  * same log on a second RFCOMM service for the phone engine-sound app; see {@link TelemetryProtocol}.
  */
 public final class CarRelay {
-    private static final long PING_MS = 10000, RETRY_MS = 5000;
+    private static final long PING_MS = 10000, RETRY_MS = 5000, DAYNIGHT_POLL_MS = 3000;
     /** The relay starts well within this time after ignition; a later start is an update or restart. */
     private static final long FRESH_BOOT_MS = 4 * 60 * 1000;
     /** Drive mode code for ECO (see DriveModeLight). */
@@ -61,6 +61,9 @@ public final class CarRelay {
     /** Last My Drive feedback [powertrain, suspension, steering] from mIndividualModeFeedback (null = not seen yet). */
     private int[] myDrive;
     private long myDriveVersion;
+    /** Car auto-brightness illumination state from VideoSetupService (TRUE = DAY, FALSE = NIGHT, null = unknown). */
+    private Boolean dayNight;
+    private long dayNightVersion;
     /** Last ignition value seen in the log was OFF (read-log thread only). */
     private boolean ignitionOff;
     /** Log time of day (ms) of the last ignition on, -1 if none (read-log thread only). */
@@ -96,7 +99,9 @@ public final class CarRelay {
         final CarRelay relay = new CarRelay();
         relay.restoreFromOwnLog(new File(RECORD_DIR, "relay.log"),
                 android.os.SystemClock.elapsedRealtime() < FRESH_BOOT_MS);
+        relay.seedInitialDayNight();
         start(new Runnable() { public void run() { relay.readLog(); } }, "sml-log");
+        start(new Runnable() { public void run() { relay.pollDayNight(); } }, "daynight-poll");
         start(new Runnable() { public void run() { relay.serve(); } }, "rfcomm");
         start(new Runnable() { public void run() { relay.serveTelemetry(); } }, "telemetry");
         start(new Runnable() { public void run() { record(); } }, "recorder");
@@ -125,7 +130,7 @@ public final class CarRelay {
                 // SystemService at V: the reverse status is only logged at verbose level.
                 // "-v time": the ignition rule below compares the head unit's own log times.
                 process = new ProcessBuilder("logcat", "-b", "main", "-b", "system", "-v", "time", "-s",
-                        "SystemService:V", "LightService:D", "WifiService:D")
+                        "SystemService:V", "LightService:D", "WifiService:D", "VideoSetupService:V")
                         .redirectErrorStream(true).start();
                 BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"));
                 String line;
@@ -166,6 +171,8 @@ public final class CarRelay {
         }
         int[] feedback = RelayProtocol.parseMyDriveLogLine(line);
         if (feedback != null) publishMyDrive(feedback);
+        Boolean day = RelayProtocol.parseDayNightLogLine(line);
+        if (day != null) publishDayNight(day.booleanValue(), "log");
         Boolean ignition = RelayProtocol.parseIgnitionLogLine(line);
         if (ignition != null) {
             // The car returns to ECO at every ignition on, with no drive mode line of its own.
@@ -295,6 +302,7 @@ public final class CarRelay {
         byte[] status = null;
         int mode = 0;
         int[] restoredMyDrive = null;
+        Boolean restoredDayNight = null;
         BufferedReader reader = null;
         try {
             reader = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(file), "US-ASCII"));
@@ -323,6 +331,14 @@ public final class CarRelay {
                 if (at > 0 && line.indexOf(' ') == at) {
                     int[] parsed = RelayProtocol.decodeMyDrive(RelayProtocol.MYDRIVE_PREFIX + line.substring(at + 9).trim());
                     if (parsed != null) restoredMyDrive = parsed;
+                    continue;
+                }
+                // Only "<time> daynight 1|0" lines (ignoring any summary line).
+                at = line.indexOf(" daynight ");
+                if (at > 0 && line.indexOf(' ') == at) {
+                    String rest = line.substring(at + 10).trim();
+                    if (rest.startsWith("1")) restoredDayNight = Boolean.TRUE;
+                    else if (rest.startsWith("0")) restoredDayNight = Boolean.FALSE;
                 }
             }
         } catch (IOException ignored) {
@@ -335,12 +351,66 @@ public final class CarRelay {
             if (status != null) { latest = status; version++; }
             if (mode != 0) { driveMode = mode; modeVersion++; }
             if (restoredMyDrive != null) { myDrive = restoredMyDrive; myDriveVersion++; }
+            if (restoredDayNight != null) { dayNight = restoredDayNight; dayNightVersion++; }
         }
         if (mode != 0) updateTelemetry(null, null, null, Integer.valueOf(mode));
         log("restored " + (status == null ? "-" : RelayProtocol.encodeStatus(status)) + " mode " + mode
                 + (restoredMyDrive == null ? ""
                         : " mydrive " + restoredMyDrive[0] + " " + restoredMyDrive[1] + " " + restoredMyDrive[2])
+                + (restoredDayNight == null ? "" : " daynight " + (restoredDayNight.booleanValue() ? 1 : 0))
                 + (freshBoot ? " (fresh boot: ECO)" : ""));
+    }
+
+    /**
+     * One-shot read-only query to OEM VideoSetupService on startup so the phone immediately knows
+     * whether it is currently DAY or NIGHT before the first illumination transition occurs.
+     * Sends no commands and falls back cleanly if the service is unavailable.
+     */
+    private void seedInitialDayNight() {
+        Boolean day = queryVideoSetupDayNight();
+        if (day != null) publishDayNight(day.booleanValue(), "videosetup");
+    }
+
+    /**
+     * Read-only 3-second poll of OEM VideoSetupService so tunnel/garage day-night transitions are
+     * detected even when VideoSetupService does not emit a logcat line. Sends no commands.
+     */
+    private void pollDayNight() {
+        while (true) {
+            sleep(DAYNIGHT_POLL_MS);
+            Boolean day = queryVideoSetupDayNight();
+            if (day != null) publishDayNight(day.booleanValue(), "videosetup");
+        }
+    }
+
+    private Boolean queryVideoSetupDayNight() {
+        try {
+            Class<?> serviceCls = Class.forName("com.hkmc.Service");
+            String svcName = (String) serviceCls.getField("VIDEOSETUP_SERVICE").get(null);
+            if (svcName == null) return null;
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            Object binder = smCls.getMethod("getService", String.class).invoke(null, svcName);
+            if (binder == null) return null;
+            Class<?> stubCls = Class.forName("com.hkmc.setup.IVideoSetupService$Stub");
+            Object svc = stubCls.getMethod("asInterface", android.os.IBinder.class).invoke(null, binder);
+            if (svc == null) return null;
+            Object newSensor = svc.getClass().getMethod("isNewLightSensorOn").invoke(svc);
+            if (!Boolean.TRUE.equals(newSensor)) return null;
+            Object illum = svc.getClass().getMethod("getIlluminateStatus").invoke(svc);
+            return illum instanceof Boolean ? (Boolean) illum : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void publishDayNight(boolean day, String source) {
+        synchronized (lock) {
+            if (dayNight != null && dayNight.booleanValue() == day) return;
+            dayNight = Boolean.valueOf(day);
+            dayNightVersion++;
+            lock.notifyAll();
+        }
+        log("daynight " + (day ? 1 : 0) + " (" + source + ")");
     }
 
     private void publishMyDrive(int[] feedback) {
@@ -473,16 +543,18 @@ public final class CarRelay {
 
     private void stream(OutputStream output) throws IOException {
         write(output, RelayProtocol.HELLO);
-        long sent = -1, sentAlert = 0, sentMode = 0, sentMyDrive = 0;
+        long sent = -1, sentAlert = 0, sentMode = 0, sentMyDrive = 0, sentDayNight = 0;
         while (true) {
             byte[] status;
-            long current, currentAlert, currentMode, currentMyDrive;
+            long current, currentAlert, currentMode, currentMyDrive, currentDayNight;
             boolean active;
             int mode;
             int[] feedback;
+            Boolean day;
             synchronized (lock) {
                 if ((latest == null || version == sent) && alertVersion == sentAlert
-                        && modeVersion == sentMode && myDriveVersion == sentMyDrive) {
+                        && modeVersion == sentMode && myDriveVersion == sentMyDrive
+                        && dayNightVersion == sentDayNight) {
                     try { lock.wait(PING_MS); } catch (InterruptedException e) { throw new IOException("interrupted"); }
                 }
                 status = latest;
@@ -493,6 +565,8 @@ public final class CarRelay {
                 currentMode = modeVersion;
                 feedback = myDrive;
                 currentMyDrive = myDriveVersion;
+                day = dayNight;
+                currentDayNight = dayNightVersion;
             }
             boolean wrote = false;
             if (currentMode != sentMode) {
@@ -503,6 +577,11 @@ public final class CarRelay {
             if (feedback != null && currentMyDrive != sentMyDrive) {
                 write(output, RelayProtocol.encodeMyDrive(feedback));
                 sentMyDrive = currentMyDrive;
+                wrote = true;
+            }
+            if (day != null && currentDayNight != sentDayNight) {
+                write(output, RelayProtocol.encodeDayNight(day.booleanValue()));
+                sentDayNight = currentDayNight;
                 wrote = true;
             }
             // The alert precedes the status it explains, so the phone already knows not to fade.

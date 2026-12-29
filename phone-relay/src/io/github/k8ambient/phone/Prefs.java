@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import io.github.k8ambient.core.ColorOrder;
 import io.github.k8ambient.core.ColorTone;
 import io.github.k8ambient.core.CustomLampProfile;
+import io.github.k8ambient.core.DayNightBrightness;
 import io.github.k8ambient.core.DriveModeLight;
 import io.github.k8ambient.core.HueBrightness;
 import io.github.k8ambient.core.K8LotusMapping;
@@ -105,6 +106,9 @@ final class Prefs {
     static final String FADE_MS = "fadeMs", GAMMA = "gamma10", RED = "redGain", GREEN = "greenGain", BLUE = "blueGain", MAX = "maxBrightness";
     /** Zengge maximum (lamp %), separate because the user's Zengge strip is calibrated at 100 %. */
     static final String ZENGGE_MAX = "zenggeMaxBrightness";
+    /** Day/night automatic brightness link settings. */
+    static final String DAY_NIGHT_MODE = "dayNightMode", DAY_RATIO = "dayRatio", NIGHT_RATIO = "nightRatio",
+            DAY_START_HOUR = "dayStartHour", NIGHT_START_HOUR = "nightStartHour";
 
     static final int DEFAULT_FADE_MS = 300;
 
@@ -115,7 +119,27 @@ final class Prefs {
         if (GAMMA.equals(key)) return prefs.getInt(key, 18);
         if (BLUE.equals(key)) return prefs.getInt(key, 85);
         if (MAX.equals(key)) return prefs.getInt(key, 20);
+        if (DAY_RATIO.equals(key)) return clamp(prefs.getInt(key, DayNightBrightness.DEFAULT_DAY_RATIO),
+                DayNightBrightness.MIN_DAY_RATIO, DayNightBrightness.MAX_DAY_RATIO);
+        if (NIGHT_RATIO.equals(key)) return clamp(prefs.getInt(key, DayNightBrightness.DEFAULT_NIGHT_RATIO),
+                DayNightBrightness.MIN_NIGHT_RATIO, DayNightBrightness.MAX_NIGHT_RATIO);
         return prefs.getInt(key, 100);
+    }
+
+    int dayNightMode() {
+        return clamp(prefs.getInt(DAY_NIGHT_MODE, DayNightBrightness.MODE_CAR_AUTO),
+                DayNightBrightness.MODE_OFF, DayNightBrightness.MODE_SCHEDULE);
+    }
+
+    void setDayNightMode(int mode) {
+        prefs.edit().putInt(DAY_NIGHT_MODE,
+                clamp(mode, DayNightBrightness.MODE_OFF, DayNightBrightness.MODE_SCHEDULE)).apply();
+    }
+
+    DayNightBrightness dayNightBrightness() {
+        int start = clamp(prefs.getInt(DAY_START_HOUR, DayNightBrightness.DEFAULT_DAY_START_HOUR), 0, 23);
+        int end = clamp(prefs.getInt(NIGHT_START_HOUR, DayNightBrightness.DEFAULT_NIGHT_START_HOUR), 0, 23);
+        return new DayNightBrightness(dayNightMode(), get(DAY_RATIO), get(NIGHT_RATIO), start, end);
     }
 
     void set(String key, int value) { prefs.edit().putInt(key, value).apply(); }

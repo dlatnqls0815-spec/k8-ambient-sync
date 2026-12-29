@@ -21,6 +21,7 @@ import io.github.k8ambient.core.AlertTailFilter;
 import io.github.k8ambient.core.AmbientState;
 import io.github.k8ambient.core.ColorTone;
 import io.github.k8ambient.core.CustomLampProfile;
+import io.github.k8ambient.core.DayNightBrightness;
 import io.github.k8ambient.core.DriveModeLight;
 import io.github.k8ambient.core.Fader;
 import io.github.k8ambient.core.HueBrightness;
@@ -35,6 +36,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -47,13 +49,19 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class RelayService extends Service {
     static final String ACTION_RELOAD_THEMES = "io.github.k8ambient.phone.RELOAD_THEMES";
     static final String ACTION_RELOAD_LAMPS = "io.github.k8ambient.phone.RELOAD_LAMPS";
+    static final String ACTION_RESEND_NOW = "io.github.k8ambient.phone.RESEND_NOW";
+    static final String ACTION_RECONNECT_LAMPS = "io.github.k8ambient.phone.RECONNECT_LAMPS";
     private static final String CHANNEL = "relay";
     private static final long TICK_MS = 25, LINK_TIMEOUT_MS = 30000;
     private static final long STARTUP_FADE_MS = 600;
-    /** Reconnect pacing for lamps: fast while the car is live, gentle while parked so BLE stays healthy. */
-    private static final long LAMP_RETRY_CAR_ON_MS = 3000, LAMP_RETRY_CAR_OFF_MS = 20000;
-    /** Confirming resend for speed-camera alert (0.18 s) and after lamp reconnect (0.9 s). */
-    private static final long ALERT_CONFIRM_RESEND_MS = 180, RECONNECT_CONFIRM_RESEND_MS = 900;
+    /** Reconnect pacing for lamps: fast while the car is live, slow (60 s) while parked to avoid BLE stack churn. */
+    private static final long LAMP_RETRY_CAR_ON_MS = 3000, LAMP_RETRY_CAR_OFF_MS = 60000;
+    /** Confirming resends: speed-camera alert (0.18 s), post-reconnect (0.9 s + 2.5 s), Lotus anti-rainbow keepalive (15 s). */
+    private static final long ALERT_CONFIRM_RESEND_MS = 180;
+    private static final long RECONNECT_CONFIRM_1_MS = 900, RECONNECT_CONFIRM_2_MS = 2500;
+    private static final long LOTUS_KEEPALIVE_MS = 15000;
+    /** Debounce car illumination transitions (2 s) and poll local schedule fallback every minute. */
+    private static final long DAYNIGHT_DEBOUNCE_MS = 2000, SCHEDULE_CHECK_MS = 60000;
     private static final SyncEngine.Clock ELAPSED_CLOCK = new SyncEngine.Clock() {
         public long nowMillis() { return SystemClock.elapsedRealtime(); }
     };
@@ -67,6 +75,7 @@ public final class RelayService extends Service {
     private volatile long lastLineAt;
     private volatile AmbientState lastPushedState;
     private volatile boolean lastPushedWarning;
+    private volatile Boolean carDayNight;
     /**
      * While the car is off the retry interval grows to 30 s, so at ignition the phone used to reach the
      * relay up to 30 s late (2026-11-11: relay ready 17:46:34, phone 17:47:01). When the phone's
@@ -85,11 +94,14 @@ public final class RelayService extends Service {
         final Fader fader = new Fader();
         ColorTone tone = ColorTone.NEUTRAL;
         HueBrightness hue = HueBrightness.NEUTRAL;
+        DayNightBrightness dayNight = DayNightBrightness.OFF;
         long fadeMs;
         AmbientState lastMapped;
         boolean cameraWarning, recoveryFade, wasConnected;
-        long warningOnWrites, warningOffWrites;
+        Boolean lastEffectiveDay;
+        long warningOnWrites, warningOffWrites, lastLotusKeepaliveAt, lastScheduleCheckAt;
 
+        final boolean lotus;
         final boolean zengge;
         final boolean instant;
         final String customId;
@@ -97,12 +109,14 @@ public final class RelayService extends Service {
 
         Lamp(String name, boolean zengge, boolean instant, String customId, SyncEngine engine) {
             this.engine = engine;
+            this.lotus = !zengge && customId == null;
             this.zengge = zengge;
             this.instant = instant;
             this.customId = customId;
             this.logName = customId != null ? "custom:" + customId : (zengge ? "zengge" : "lotus");
             engine.setClock(ELAPSED_CLOCK);
             engine.setMaxRetryDelayMs(carConnected ? LAMP_RETRY_CAR_ON_MS : LAMP_RETRY_CAR_OFF_MS);
+            if (lotus) engine.setResendColorAfterBrightness(true);
             thread = new HandlerThread(name);
             thread.start();
             handler = new Handler(thread.getLooper());
@@ -120,20 +134,64 @@ public final class RelayService extends Service {
             }
         };
 
-        /** One extra color write after reconnect settles, recovering lamps that ignored the first packet at power-on. */
+        /** Full brightness + static color resend after reconnect, recovering controllers whose boot rainbow ignored early packets. */
         final Runnable reconnectResend = new Runnable() {
             public void run() {
                 if (stopping || !engine.isConnected()) return;
-                engine.requestColorResend();
+                engine.requestFullResend();
                 render(SystemClock.elapsedRealtime());
             }
         };
 
-        void onCarActive() {
+        /** Second confirming resend after reconnect (2.5 s) to outlast Lotus power-on rainbow welcome animations. */
+        final Runnable reconnectResendLate = new Runnable() {
+            public void run() {
+                if (stopping || !engine.isConnected()) return;
+                engine.requestFullResend();
+                render(SystemClock.elapsedRealtime());
+            }
+        };
+
+        void resendNow() {
+            handler.post(new Runnable() {
+                public void run() {
+                    if (stopping || lastMapped == null) return;
+                    long now = SystemClock.elapsedRealtime();
+                    lastLotusKeepaliveAt = now;
+                    fader.target(toned(lastMapped), now, 0);
+                    engine.requestFullResend();
+                    render(now);
+                }
+            });
+        }
+
+        void reconnectNow() {
+            handler.post(new Runnable() {
+                public void run() {
+                    if (stopping) return;
+                    long now = SystemClock.elapsedRealtime();
+                    handler.removeCallbacks(reconnectResend);
+                    handler.removeCallbacks(reconnectResendLate);
+                    wasConnected = false;
+                    lastLotusKeepaliveAt = now;
+                    if (lastMapped != null) fader.target(toned(lastMapped), now, 0);
+                    engine.setMaxRetryDelayMs(LAMP_RETRY_CAR_ON_MS);
+                    engine.requestReconnect();
+                }
+            });
+        }
+
+        void onCarActive(final boolean resendIfConnected) {
             handler.post(new Runnable() {
                 public void run() {
                     engine.setMaxRetryDelayMs(LAMP_RETRY_CAR_ON_MS);
                     engine.resetRetry();
+                    if (resendIfConnected && engine.isConnected() && lastMapped != null) {
+                        long now = SystemClock.elapsedRealtime();
+                        lastLotusKeepaliveAt = now;
+                        fader.target(toned(lastMapped), now, 0);
+                        engine.requestFullResend();
+                    }
                 }
             });
         }
@@ -146,10 +204,45 @@ public final class RelayService extends Service {
             });
         }
 
+        /** Debounced day/night brightness transition when car illumination or local schedule changes. */
+        final Runnable dayNightApply = new Runnable() {
+            public void run() {
+                if (stopping) return;
+                long now = SystemClock.elapsedRealtime();
+                int hour = currentHour();
+                Boolean eff = dayNight.effectiveIsDay(carDayNight, hour);
+                RelayStatus.dayNightSummary = formatDayNightSummary(dayNight, carDayNight, hour);
+                if (eff == null ? lastEffectiveDay == null : eff.equals(lastEffectiveDay)) return;
+                lastEffectiveDay = eff;
+                if (lastMapped == null || cameraWarning) return;
+                AmbientState next = toned(lastMapped);
+                lastLotusKeepaliveAt = now;
+                fader.target(next, now, instant ? 0 : fadeMs);
+                if (instant) render(now);
+                DiagLog.event("daynight", logName + " " + RelayStatus.dayNightSummary + " → 출력 " + next.brightness + "%");
+            }
+        };
+
+        void onCarDayNightChanged() {
+            handler.removeCallbacks(dayNightApply);
+            handler.postDelayed(dayNightApply, DAYNIGHT_DEBOUNCE_MS);
+        }
+
         final Runnable tick = new Runnable() {
             public void run() {
                 if (stopping) return;
-                render(SystemClock.elapsedRealtime());
+                long now = SystemClock.elapsedRealtime();
+                if (dayNight.mode != DayNightBrightness.MODE_OFF && now - lastScheduleCheckAt >= SCHEDULE_CHECK_MS) {
+                    lastScheduleCheckAt = now;
+                    int hour = currentHour();
+                    Boolean eff = dayNight.effectiveIsDay(carDayNight, hour);
+                    RelayStatus.dayNightSummary = formatDayNightSummary(dayNight, carDayNight, hour);
+                    if (eff != null && !eff.equals(lastEffectiveDay)) {
+                        dayNightApply.run();
+                        now = SystemClock.elapsedRealtime();
+                    }
+                }
+                render(now);
                 handler.postDelayed(this, TICK_MS);
             }
         };
@@ -158,6 +251,19 @@ public final class RelayService extends Service {
             AmbientState shown = fader.current(now);
             if (shown == null) return;
             engine.onState(shown);
+            // Periodic idempotent static-color refresh for Lotus while driving: snaps out of rainbow/demo mode
+            // if the lamp MCU ever glitched without dropping BLE, and detects silent zombie links faster.
+            if (lotus && carConnected && wasConnected && engine.isConnected() && !cameraWarning
+                    && shown.on && !fader.active(now)) {
+                if (lastLotusKeepaliveAt == 0) {
+                    lastLotusKeepaliveAt = now;
+                } else if (now - lastLotusKeepaliveAt >= LOTUS_KEEPALIVE_MS) {
+                    lastLotusKeepaliveAt = now;
+                    engine.requestColorResend();
+                }
+            } else {
+                lastLotusKeepaliveAt = now;
+            }
             long startupFade = fadeMs == 0 || cameraWarning ? 0 : STARTUP_FADE_MS;
             long sentBefore = engine.getSuccessfulWrites();
             try { engine.tick(now, startupFade); } catch (RuntimeException error) {
@@ -166,8 +272,14 @@ public final class RelayService extends Service {
             }
             boolean connectedNow = engine.isConnected();
             if (connectedNow && !wasConnected) {
+                lastLotusKeepaliveAt = now;
                 handler.removeCallbacks(reconnectResend);
-                handler.postDelayed(reconnectResend, RECONNECT_CONFIRM_RESEND_MS);
+                handler.removeCallbacks(reconnectResendLate);
+                handler.postDelayed(reconnectResend, RECONNECT_CONFIRM_1_MS);
+                handler.postDelayed(reconnectResendLate, RECONNECT_CONFIRM_2_MS);
+            } else if (!connectedNow && wasConnected) {
+                handler.removeCallbacks(reconnectResend);
+                handler.removeCallbacks(reconnectResendLate);
             }
             wasConnected = connectedNow;
             if (zengge && cameraWarning && engine.getSuccessfulWrites() != sentBefore) {
@@ -188,14 +300,31 @@ public final class RelayService extends Service {
                     tone = prefs.tone(zengge);
                 }
                 hue = prefs.hueBrightness();
+                dayNight = prefs.dayNightBrightness();
                 fadeMs = prefs.fadeMs();
-                if (lastMapped != null) fader.target(toned(lastMapped), SystemClock.elapsedRealtime(), 0);
+                int hour = currentHour();
+                lastEffectiveDay = dayNight.effectiveIsDay(carDayNight, hour);
+                RelayStatus.dayNightSummary = formatDayNightSummary(dayNight, carDayNight, hour);
+                if (lastMapped != null) {
+                    long now = SystemClock.elapsedRealtime();
+                    AmbientState next = toned(lastMapped);
+                    lastLotusKeepaliveAt = now;
+                    fader.target(next, now, 0);
+                    if (lotus) engine.requestFullResend();
+                    DiagLog.event("tone", logName + " 최대 " + tone.maxBrightness + "% (" + RelayStatus.dayNightSummary
+                            + ") → 출력 밝기 " + next.brightness + "%");
+                }
             }
         };
 
-        /** Tone correction, then the per-color brightness ratio (hue of the factory color). */
+        /** Tone correction, hue brightness ratio, then day/night auto-brightness multiplier. */
         AmbientState toned(AmbientState state) {
-            return hue.apply(state, tone.apply(state));
+            AmbientState out = hue.apply(state, tone.apply(state));
+            out = dayNight.apply(out, carDayNight, currentHour());
+            if (lotus && out.on && out.brightness < 1) {
+                out = new AmbientState(out.red, out.green, out.blue, 1, true);
+            }
+            return out;
         }
 
         void show(final AmbientState state, final boolean warningFrame) {
@@ -215,6 +344,7 @@ public final class RelayService extends Service {
                     recoveryFade = !warningFrame && (cameraWarning || (recoveryFade && fader.active(now)));
                     lastMapped = state;
                     cameraWarning = warningFrame;
+                    lastLotusKeepaliveAt = now;
                     // The factory alert blinks once a second; a fade would blur and delay it.
                     // Instant lamps (Zengge / instant custom) send one ordinary color immediately.
                     long duration = warningFrame || (instant && !recoveryFade) ? 0 : fadeMs;
@@ -235,6 +365,20 @@ public final class RelayService extends Service {
         }
     }
 
+    private static int currentHour() {
+        return Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+    }
+
+    static String formatDayNightSummary(DayNightBrightness policy, Boolean carDay, int hour) {
+        if (policy.mode == DayNightBrightness.MODE_OFF) return "꺼짐";
+        Boolean isDay = policy.effectiveIsDay(carDay, hour);
+        int ratio = policy.ratioFor(carDay, hour);
+        String source = policy.usingCarSignal(carDay)
+                ? "차량 조도"
+                : (policy.mode == DayNightBrightness.MODE_CAR_AUTO ? "시간대 폴백" : "시간대");
+        return (Boolean.TRUE.equals(isDay) ? "주간 " : "야간 ") + ratio + "% (" + source + ")";
+    }
+
     private static CustomLampProfile findCustom(Prefs prefs, String id) {
         for (CustomLampProfile p : prefs.customLamps()) {
             if (p.id.equals(id)) return p;
@@ -252,6 +396,16 @@ public final class RelayService extends Service {
         }
         if (intent != null && ACTION_RELOAD_LAMPS.equals(intent.getAction())) {
             if (started && btAdapter != null) reloadCustomLamps(new Prefs(this));
+            return START_STICKY;
+        }
+        if (intent != null && ACTION_RESEND_NOW.equals(intent.getAction())) {
+            DiagLog.event("app", "수동 색·밝기 재전송 요청");
+            for (Lamp lamp : lamps) lamp.resendNow();
+            return START_STICKY;
+        }
+        if (intent != null && ACTION_RECONNECT_LAMPS.equals(intent.getAction())) {
+            DiagLog.event("app", "수동 조명 BLE 재연결 요청");
+            for (Lamp lamp : lamps) lamp.reconnectNow();
             return START_STICKY;
         }
         // startForegroundService() requires startForeground() on every start, even one that exits at once.
@@ -303,7 +457,7 @@ public final class RelayService extends Service {
                 if (device == null || !carAddress.equalsIgnoreCase(device.getAddress())) return;
                 fastRetryUntil = SystemClock.elapsedRealtime() + FAST_WINDOW_MS;
                 DiagLog.event("car", "차량 블루투스 연결 감지 → 즉시 재접속");
-                for (Lamp lamp : lamps) lamp.onCarActive();
+                for (Lamp lamp : lamps) lamp.onCarActive(false);
                 synchronized (carWake) { carWake.notifyAll(); }
             }
         };
@@ -370,7 +524,7 @@ public final class RelayService extends Service {
                 opened.connect();
                 lastLineAt = SystemClock.elapsedRealtime();
                 carConnected = true;
-                for (Lamp lamp : lamps) lamp.onCarActive();
+                for (Lamp lamp : lamps) lamp.onCarActive(true);
                 RelayStatus.car("연결됨");
                 backoff = 3000;
                 BufferedReader reader = new BufferedReader(new InputStreamReader(opened.getInputStream(), "US-ASCII"));
@@ -408,6 +562,14 @@ public final class RelayService extends Service {
                         sportBase.onMyDrive(feedback);
                         RelayStatus.myDrive = RelayStatus.stamp("엔진 " + feedback[0] + " / 서스 " + feedback[1]
                                 + " / 핸들 " + feedback[2]);
+                        continue;
+                    }
+                    Boolean day = RelayProtocol.decodeDayNight(line);
+                    if (day != null) {
+                        DiagLog.event("rx", line.trim());
+                        carDayNight = day;
+                        RelayStatus.carDayNight = day;
+                        for (Lamp lamp : lamps) lamp.onCarDayNightChanged();
                         continue;
                     }
                     Boolean alert = RelayProtocol.decodeAlert(line);
@@ -465,6 +627,8 @@ public final class RelayService extends Service {
                 RelayStatus.car("차량 주소 오류");
             } finally {
                 carConnected = false;
+                carDayNight = null;
+                RelayStatus.carDayNight = null;
                 for (Lamp lamp : lamps) lamp.onCarIdle();
                 BluetoothSocket open = socket;
                 socket = null;

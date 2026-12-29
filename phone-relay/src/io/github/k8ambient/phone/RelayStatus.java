@@ -25,6 +25,8 @@ final class RelayStatus {
     static volatile boolean currentOn;
     static volatile int currentR, currentG, currentB, currentBrightness;
     static volatile boolean currentWarning;
+    static volatile Boolean carDayNight;
+    static volatile String dayNightSummary = "-";
 
     private RelayStatus() {}
 
@@ -89,5 +91,7 @@ final class RelayStatus {
         currentOn = false;
         currentR = currentG = currentB = currentBrightness = 0;
         currentWarning = false;
+        carDayNight = null;
+        dayNightSummary = "-";
     }
 }
